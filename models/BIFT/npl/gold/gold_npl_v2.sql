@@ -7,7 +7,8 @@
         materialized='table',
         alias='gold_npl_v2',
         pre_hook=[
-            "SET LOCAL work_mem = '256MB'"
+            "ANALYZE bift.silver_oa_transaction",
+            "SET LOCAL work_mem = '512MB'"
         ]
     )
 }}
@@ -102,11 +103,7 @@ WITH non_purchasing AS (
         SELECT *
         FROM {{ ref('bronze_cb') }}
         {% if ns.filter_periods and (ns.period_pairs | length) > 0 %}
-        WHERE (tahun, periode) IN (
-            {%- for pair in ns.period_pairs -%}
-            ({{ pair[0] }}, {{ pair[1] }}){% if not loop.last %}, {% endif %}
-            {%- endfor -%}
-        )
+        WHERE {{ bift_range_predicate(ns.period_pairs, 'tahun', 'periode') }}
         {% endif %}
     ) s
     LEFT JOIN raw_ficom_m2.m_channel_classifications cc
