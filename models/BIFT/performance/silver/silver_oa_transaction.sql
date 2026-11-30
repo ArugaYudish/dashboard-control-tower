@@ -1,5 +1,5 @@
 {%- set ns = namespace() -%}
-{%- do bift_resolve_cycle_window(ns, relation_schema='bift', relation_name='silver_oa_transaction', default_lookback_weeks=2) -%}
+{%- do bift_resolve_cycle_window(ns, default_lookback_weeks=2) -%}
 
 {{
     config(
@@ -45,12 +45,8 @@ WITH bronze_cb_distinct AS (
         latitude,
         longitude
     FROM {{ ref('bronze_cb') }}
-    {% if is_incremental() and ns.filter_periods and (ns.period_pairs | length) > 0 %}
-    WHERE (tahun, periode) IN (
-        {%- for pair in ns.period_pairs -%}
-        ({{ pair[0] }}, {{ pair[1] }}){% if not loop.last %}, {% endif %}
-        {%- endfor -%}
-    )
+    {% if ns.filter_periods and (ns.period_pairs | length) > 0 %}
+    WHERE {{ bift_range_predicate(ns.period_pairs, 'tahun', 'periode') }}
     {% endif %}
     ORDER BY tahun, periode, distributor_id, cust_id
 ),
@@ -73,12 +69,8 @@ vd AS (
     FROM {{ ref('vfsales_det') }}
     WHERE sts = '905'
       AND inv_val > 0
-    {% if is_incremental() and ns.filter_periods and (ns.week_pairs | length) > 0 %}
-      AND ("year", week_no) IN (
-          {%- for wp in ns.week_pairs -%}
-          ({{ wp[0] }}, {{ wp[1] }}){% if not loop.last %}, {% endif %}
-          {%- endfor -%}
-      )
+    {% if ns.filter_periods and (ns.week_pairs | length) > 0 %}
+      AND {{ bift_range_predicate(ns.week_pairs, '"year"', 'week_no') }}
       AND ("year", prd_no, week_no) IN (
           {%- for ypw in ns.ypw_triples -%}
           ({{ ypw[0] }}, {{ ypw[1] }}, {{ ypw[2] }}){% if not loop.last %}, {% endif %}

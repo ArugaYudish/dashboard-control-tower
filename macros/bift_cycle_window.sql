@@ -166,6 +166,40 @@
 {% endmacro %}
 
 
+{% macro bift_range_predicate(pairs, year_col, sub_col) -%}
+    {%- set grouped = namespace(years=[], ranges=[]) -%}
+    {%- for pair in pairs -%}
+        {%- set y = pair[0] | int -%}
+        {%- set s = pair[1] | int -%}
+        {%- if y not in grouped.years -%}
+            {%- set grouped.years = grouped.years + [y] -%}
+        {%- endif -%}
+    {%- endfor -%}
+    {%- for y in grouped.years -%}
+        {%- set bounds = namespace(min_s=none, max_s=none) -%}
+        {%- for pair in pairs -%}
+            {%- if (pair[0] | int) == y -%}
+                {%- set s = pair[1] | int -%}
+                {%- if bounds.min_s is none or s < bounds.min_s -%}
+                    {%- set bounds.min_s = s -%}
+                {%- endif -%}
+                {%- if bounds.max_s is none or s > bounds.max_s -%}
+                    {%- set bounds.max_s = s -%}
+                {%- endif -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- set grouped.ranges = grouped.ranges + ["(" ~ year_col ~ " = " ~ y ~ " AND " ~ sub_col ~ " BETWEEN " ~ bounds.min_s ~ " AND " ~ bounds.max_s ~ ")"] -%}
+    {%- endfor -%}
+    {%- if (grouped.ranges | length) == 1 -%}
+        {{ grouped.ranges[0] }}
+    {%- elif (grouped.ranges | length) > 1 -%}
+        ({{ grouped.ranges | join(' OR ') }})
+    {%- else -%}
+        1 = 1
+    {%- endif -%}
+{%- endmacro %}
+
+
 {% macro bift_delete_target_periods(mode='tp') %}
     {%- if execute and is_incremental() -%}
         {%- if var('all_periods', false) -%}
