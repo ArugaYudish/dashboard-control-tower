@@ -106,7 +106,8 @@ select channel, a.year, a.period, a.periodname, a.week, nsm_id, nsm_name, grsm_i
 	spo_qty, spo_value, alokasi_qty, alokasi_value,
 	-- stock subdist (spx.v_stock_dist via silver_sales_performance_parent), ditambah di akhir
 	-- supaya posisi kolom lama tetap stabil untuk Superset.
-	stock_qty, stock_value
+	stock_qty, stock_value,
+	sta_sl_fdos_qty, sta_sl_fdos_value
 FROM
 (select channel, ssp.year, ssp.period, ssp.periodname, ssp.week,nsm_id,nsm_name,grsm_id,grsm_name,rsm_id,rsm_name,ss_id,ss_name,sbu_id,sbu_name,brand_id,brand_name,subbrand_id,subbrand_name,ssp.parent_id,parent_name,flag_sku,
 	ssp.distributor_id,distributor_name,
@@ -114,7 +115,8 @@ FROM
 	SUM(fdos_update) as fdos_update, SUM(fdos_value) as fdos_value, SUM(sta_qty) as sta_qty, SUM(sta_value) as sta_value,
 	SUM(spo_qty) as spo_qty, SUM(spo_value) as spo_value,
 	SUM(alokasi_qty) as alokasi_qty, SUM(alokasi_value) as alokasi_value,
-	SUM(stock_qty) as stock_qty, SUM(stock_value) as stock_value
+	SUM(stock_qty) as stock_qty, SUM(stock_value) as stock_value,
+	SUM(sta_sl_fdos_qty) as sta_sl_fdos_qty, SUM(sta_sl_fdos_value) as sta_sl_fdos_value
 from spx.silver_sales_performance_parent ssp
 	inner join cycle_week cw on ssp.year = cw.year and ssp.period = cw.period and ssp.week = cw.week
 group by channel, ssp.year, ssp.period, ssp.periodname, ssp.week,nsm_id,nsm_name,grsm_id,grsm_name,rsm_id,rsm_name,ss_id,ss_name,sbu_id,sbu_name,brand_id,
