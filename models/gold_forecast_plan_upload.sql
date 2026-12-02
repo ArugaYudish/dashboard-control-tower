@@ -153,45 +153,56 @@ salfo as (
   group by s.year_upload, s.period_upload, s.year, s.period, md.sls_div, pg.pg_id, s.distributor_id
 ),
 
--- Stacked long-form rather than a `union` key spine + three left joins: distributor_id is
--- NULL on every fdis row, so joining on it would need `is not distinct from` and lose the
--- hash joins. `group by` puts the NULL distributor in its own group, which is exactly the
--- separation we want.
-metrics as (
-  select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
-         fdos_plan, 0 as fdis_plan, 0 as salfo
-  from fdos
-  union all
-  select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
-         0, fdis_plan, 0
-  from fdis
-  union all
-  select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
-         0, 0, salfo
-  from salfo
-),
-agg as (
-  select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
-         sum(fdos_plan) as fdos_plan,
-         sum(fdis_plan) as fdis_plan,
-         sum(salfo)     as salfo
-  from metrics
-  group by year_upload, period_upload, year, period, channel, pg_id, distributor_id
-),
-
--- Actual STM for the forecast month. Keyed on pg_id rather than parent_id: the output
--- grain is pg_id, so a parent_id join would copy each parent's STM onto all its product
--- groups. STM has no upload dimension, so the same value repeats on every upload vintage
--- (lead_months) of a forecast month -- filter on one vintage before summing it.
 stm as (
-  select year, period, pg_id, distributor_id,
+  select year, period, channel, pg_id, distributor_id,
          sum(coalesce(stm_qty, 0))   as stm_qty,
          sum(coalesce(stm_value, 0)) as stm_value
   from spx.silver_sales_performance_parent
   where year >= extract(year from current_date) - 1
     and stm_qty is not null
     and stm_qty <> 0
-  group by year, period, pg_id, distributor_id
+  group by year, period, channel, pg_id, distributor_id
+),
+
+versi_upload as (
+  select year_upload, period_upload, year, period from fdos
+  union
+  select year_upload, period_upload, year, period from fdis
+  union
+  select year_upload, period_upload, year, period from salfo
+),
+
+-- Stacked long-form rather than a `union` key spine + three left joins: distributor_id is
+-- NULL on every fdis row, so joining on it would need `is not distinct from` and lose the
+-- hash joins. `group by` puts the NULL distributor in its own group, which is exactly the
+-- separation we want.
+metrics as (
+  select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
+         fdos_plan, 0 as fdis_plan, 0 as salfo, 0 as stm_qty, 0 as stm_value
+  from fdos
+  union all
+  select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
+         0, fdis_plan, 0, 0, 0
+  from fdis
+  union all
+  select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
+         0, 0, salfo, 0, 0
+  from salfo
+  union all
+  select v.year_upload, v.period_upload, v.year, v.period, s.channel, s.pg_id, s.distributor_id,
+         0, 0, 0, s.stm_qty, s.stm_value
+  from stm s
+  join versi_upload v on v.year = s.year and v.period = s.period
+),
+agg as (
+  select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
+         sum(fdos_plan) as fdos_plan,
+         sum(fdis_plan) as fdis_plan,
+         sum(salfo)     as salfo,
+         sum(stm_qty)   as stm_qty,
+         sum(stm_value) as stm_value
+  from metrics
+  group by year_upload, period_upload, year, period, channel, pg_id, distributor_id
 )
 
 select a.channel,
@@ -210,7 +221,7 @@ select a.channel,
        d.flag_season as flag_sku,
        a.distributor_id, md.distributor_nm as distributor_name,
        a.fdos_plan, a.fdis_plan, a.salfo,
-       coalesce(stm.stm_qty, 0) as stm_qty, coalesce(stm.stm_value, 0) as stm_value,
+       a.stm_qty, a.stm_value,
        a.pg_id, now() as loaded_at,
        cycle.jmlWeek as jumlah_week
 from agg a
@@ -227,11 +238,5 @@ left join spx.m_parent mparent on mparent.parent_id = d.parent_id
 left join spx.m_distributor md on md.distributor_id = a.distributor_id
 left join sales_hierarchy vsh
   on vsh.pg_id = a.pg_id and vsh.distributor_id = a.distributor_id
--- fdis rows (distributor_id NULL) never match, so they get stm = 0.
-left join stm
-  on  stm.year           = a.year
-  and stm.period         = a.period
-  and stm.pg_id          = a.pg_id
-  and stm.distributor_id = a.distributor_id
 left join (select year, period, count(distinct week) as jmlWeek from spx.m_cycle3 
 group by year, period) cycle ON cycle.year = a.year and cycle.period = a.period
