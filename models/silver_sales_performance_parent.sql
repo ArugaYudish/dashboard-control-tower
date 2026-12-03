@@ -14,11 +14,27 @@
    ACCESS EXCLUSIVE lock di tabel ini ikut tertahan selama tiga scan view sumber di
    bawah -- seluruh query dashboard ke tabel ini mengantre (LOCK). Watermark tetap
    hanya bergerak kalau model sukses: hook non-transaksi tidak dijalankan bila build
-   gagal. Tiap hook commit sendiri (autocommit). #}
+   gagal. Tiap hook commit sendiri (autocommit).
+
+   pre_hook planner (insiden 2026-12-02: build jalan >1 hari, menahan DROP TABLE Airbyte
+   di tabel sumber spx.* sehingga seluruh query ke tabel itu ikut mengantre):
+   * enable_mergejoin / enable_nestloop = off. CTE tidak punya statistik, dan filter
+     `cast(tahun as int)` di stm membuat planner menaksir avgs = 39 baris (nyatanya jutaan).
+     Dengan taksiran itu ia memilih Merge Join yang hanya memakai (year, week) sebagai
+     kunci, lalu mengecek pg_id/distributor_id sebagai Join Filter per pasangan baris --
+     satu week x satu week, ~100 kali. Hash join selalu memakai SEMUA kondisi `=` sebagai
+     kunci, jadi pola itu tidak mungkin muncul. wh_stock (year, week, parent_id) kena pola
+     yang sama di plan lama. Satu-satunya nested loop yang tersisa adalah week_windows
+     (join rentang, ~200 x 200 week) -- Postgres tetap memakainya walau dimatikan.
+   * statement_timeout: kalau plan memburuk lagi, build gagal sendiri dalam 1 jam alih-alih
+     memegang lock di tabel sumber berhari-hari. #}
 {{ config(
     materialized='table',
     pre_hook=[
       "set local work_mem = '256MB'",
+      "set local statement_timeout = '1h'",
+      "set local enable_mergejoin = off",
+      "set local enable_nestloop = off",
       "drop table if exists tmp_pg_dim",
       "create temp table tmp_pg_dim as
          select row_number() over (
@@ -316,38 +332,73 @@ target as (
   join pg_primary p on p.parent_id = v.parent_id
   where v.year between {{ yr_from }} and {{ yr_to }}
 ),
--- Every key present in any source. Replaces the old target-driven select + `extra_keys`
--- mirror, which duplicated ~75 lines of SELECT and could drift apart. `union` dedupes,
--- so a key found in several sources still yields one row. fdos is deliberately excluded,
--- matching the previous extra_keys behaviour.
-all_keys as (
-  select year, week, pg_id, distributor_id from stm
-  union
-  select year, week, pg_id, distributor_id from salfo
-  union
-  select year, week, pg_id, distributor_id from stock
-  union
-  select year, week, pg_id, distributor_id from omset_ibn
-  union
-  select year, week, pg_id, distributor_id from target
-  union
-  select year, week, pg_id, distributor_id from fdos
+{# Semua CTE fakta digabung lewat UNION ALL + satu GROUP BY, BUKAN `all_keys` + 8 LEFT JOIN
+   berkunci 4 kolom. Join 4 kolom antar CTE (tanpa statistik) itulah yang membuat planner
+   memilih Merge Join ber-kunci (year, week) saja untuk avgs dan build jalan >1 hari. Di sini
+   tidak ada join antar fakta sama sekali, jadi hasilnya tidak bergantung pada taksiran.
+
+   Kenapa hasilnya identik dengan versi join:
+   * Tiap CTE di bawah unik per (year, week, pg_id, distributor_id) -- semuanya di-GROUP BY
+     di kunci itu, kecuali target, yang tidak di-GROUP BY: ia unik hanya bila
+     v_target_weekly_by_parent unik per (year, week, parent_id, distributor_id). Itu
+     ASUMSI, dicek oleh scripts/explain/validate_rewrite_*.sql (cek #1). Kalau ternyata
+     dobel, versi join lama menggandakan baris; versi ini mengambil satu nilai.
+     Jadi tiap kolom metrik punya paling banyak SATU nilai
+     non-NULL per key, dan max() mengembalikannya apa adanya (tipe ikut sama); key yang tak
+     ada di sumber itu tetap NULL, persis seperti LEFT JOIN yang tidak ketemu.
+   * is_base menggantikan `all_keys`: key hanya dipertahankan bila muncul di salah satu
+     sumber dasar. avgs / avgs_ibn hanya mengisi kolom, tidak menambah key (sama seperti
+     dulu, ketika keduanya di-LEFT JOIN ke all_keys).
+   * Cabang pertama (`where false`) tidak pernah menghasilkan baris. Fungsinya hanya mengunci
+     tipe tiap kolom ke tipe CTE asalnya, supaya `null` di cabang lain ikut tipe itu, bukan
+     jadi text. year/week tetap numeric seperti dulu (int dari stm + numeric dari sumber lain).
+
+   Urutan dan nama kolom diambil dari daftar ini. Nama metrik harus unik lintas sumber. #}
+{% set fact_sources = [
+    ('target',    True,  ['target_qty', 'target_value']),
+    ('stm',       True,  ['stm_qty', 'stm_value']),
+    ('salfo',     True,  ['salfo_qty', 'salfo_value']),
+    ('stock',     True,  ['stock_qty', 'stock_value', 'git_qty', 'git_value']),
+    ('omset_ibn', True,  ['sta_qty', 'sta_value']),
+    ('fdos',      True,  ['fdos_update', 'fdos_value', 'sta_sl_fdos_qty', 'sta_sl_fdos_value',
+                          'spo_qty', 'spo_value', 'alokasi_qty', 'alokasi_value']),
+    ('avgs',      False, ['avg_5w_qty', 'avg_5w_value', 'avg_13w_qty', 'avg_13w_value']),
+    ('avgs_ibn',  False, ['avg_5w_sta_qty', 'avg_5w_sta_value'])
+] %}
+facts as (
+  select stm.year, stm.week, stm.pg_id, stm.distributor_id, false as is_base
+         {% for src, is_base, cols in fact_sources %}{% for c in cols %}, {{ src }}.{{ c }}{% endfor %}{% endfor %}
+  from {% for src, is_base, cols in fact_sources %}{{ src }}{% if not loop.last %}, {% endif %}{% endfor %}
+  where false
+  {% for src, is_base, cols in fact_sources %}
+  union all
+  select year, week, pg_id, distributor_id, {{ 'true' if is_base else 'false' }}
+         {% for src2, is_base2, cols2 in fact_sources %}{% for c in cols2 %}, {{ c if src2 == src else 'null' }}{% endfor %}{% endfor %}
+  from {{ src }}
+  {% endfor %}
+),
+merged as (
+  select year, week, pg_id, distributor_id
+         {% for src, is_base, cols in fact_sources %}{% for c in cols %}, max({{ c }}) as {{ c }}{% endfor %}{% endfor %}
+  from facts
+  group by year, week, pg_id, distributor_id
+  having bool_or(is_base)
 )
 
 select md.sls_div as channel, k.year, cr.period, to_char(to_date(cast(cr.period as text), 'MM'), 'Mon') as periodName, k.week,
        vsh.nsm_id, vsh.nsm_name, vsh.grsm_id, vsh.grsm_name, vsh.rsm_id, vsh.rsm_name, vsh.ss_id, vsh.ss_name,
        d.div_id as sbu_id, mdiv.div_nm as sbu_name, d.brand_id, mbrand.brand_nm as brand_name, d.subbrand_id, msubbrand.subbrand_nm as subbrand_name,
        d.parent_id, mparent.parent_nm as parent_name, d.flag_season as flag_sku,
-       k.distributor_id, md.distributor_nm as distributor_name, t.target_qty, t.target_value,
-       round(coalesce(salfo.salfo_qty,0),2) as salfo_qty, round(coalesce(salfo.salfo_value,0),2) as salfo_value,
-       stm.stm_qty, stm.stm_value,
-       ws.stock_ibn, ws.stock_ibn_value, fdos.fdos_update, fdos.fdos_value, oi.sta_qty as sta_qty, oi.sta_value as sta_value,
-       stock.stock_qty, stock.stock_value, a.avg_5w_qty,  a.avg_5w_value, a.avg_13w_qty, a.avg_13w_value, aibn.avg_5w_sta_qty, aibn.avg_5w_sta_value, now() as loaded_at, cr.flag,
+       k.distributor_id, md.distributor_nm as distributor_name, k.target_qty, k.target_value,
+       round(coalesce(k.salfo_qty,0),2) as salfo_qty, round(coalesce(k.salfo_value,0),2) as salfo_value,
+       k.stm_qty, k.stm_value,
+       ws.stock_ibn, ws.stock_ibn_value, k.fdos_update, k.fdos_value, k.sta_qty as sta_qty, k.sta_value as sta_value,
+       k.stock_qty, k.stock_value, k.avg_5w_qty,  k.avg_5w_value, k.avg_13w_qty, k.avg_13w_value, k.avg_5w_sta_qty, k.avg_5w_sta_value, now() as loaded_at, cr.flag,
        -- appended last so every existing column position stays stable for Superset.
        -- silver_sales_performance_chart joins prior year on this instead of the five
        -- product-attribute columns: one integer equality, hash-joinable and NULL-free.
        k.pg_id, case when md.flagdirect = '0' then 'DIRECT' else 'NON DIRECT' end as flag_direct,
-       stock.git_qty, stock.git_value,
+       k.git_qty, k.git_value,
        -- Whether the distributor's divisi matches the product's division, using the same
        -- rule as the guard in the `stock` CTE. Only stock is filtered at source; stm, salfo,
        -- omset_ibn, target and fdos still bring keys from mismatched subdists. This flag
@@ -364,12 +415,12 @@ select md.sls_div as channel, k.year, cr.period, to_char(to_date(cast(cr.period 
          false
        ) as is_divisi_match,
        -- Billed qty from SL (gold_sl_fdos.qty_bill, all SO types), priced like fdos_value.
-       fdos.sta_sl_fdos_qty, fdos.sta_sl_fdos_value,
+       k.sta_sl_fdos_qty, k.sta_sl_fdos_value,
        -- SO awal SPO dari SL (gold_sl_fdos.so_awal_spo), harga sama dengan fdos_value.
-       fdos.spo_qty, fdos.spo_value,
+       k.spo_qty, k.spo_value,
        -- Alokasi = SO awal SPK dari SL (gold_sl_fdos.so_awal_spk), harga sama dengan fdos_value.
-       fdos.alokasi_qty, fdos.alokasi_value, mbd.day as buffer_day, mldp.day as ldp_day
-from all_keys k
+       k.alokasi_qty, k.alokasi_value, mbd.day as buffer_day, mldp.day as ldp_day
+from merged k
 join cycle_ranked cr on cr.year = k.year and cr.week = k.week
 join pg_dim d on d.pg_id = k.pg_id
 left join {{ ref('division_group_map') }} dg on dg.div_id = d.div_id
@@ -385,21 +436,7 @@ left join spx.m_subbrand msubbrand
   and msubbrand.brand_id    = d.brand_id
 left join spx.m_parent mparent on mparent.parent_id = d.parent_id
 left join sales_hierarchy vsh on vsh.pg_id = k.pg_id and vsh.distributor_id = k.distributor_id
-left join target t
-  on t.year = k.year and t.week = k.week and t.pg_id = k.pg_id and t.distributor_id = k.distributor_id
-left join stm
-  on stm.year = k.year and stm.week = k.week and stm.pg_id = k.pg_id and stm.distributor_id = k.distributor_id
-left join salfo
-  on salfo.year = k.year and salfo.week = k.week and salfo.pg_id = k.pg_id and salfo.distributor_id = k.distributor_id
-left join stock
-  on stock.year = k.year and stock.week = k.week and stock.pg_id = k.pg_id and stock.distributor_id = k.distributor_id
-left join fdos
-  on fdos.year = k.year and fdos.week = k.week and fdos.pg_id = k.pg_id and fdos.distributor_id = k.distributor_id
-left join omset_ibn oi
-  on oi.year = k.year and oi.week = k.week and oi.pg_id = k.pg_id and oi.distributor_id = k.distributor_id
+-- Fakta ber-kunci (year, week, pg_id, distributor_id) sudah ada di `merged`. Hanya wh_stock
+-- yang tetap di-join: kuncinya parent_id, bukan pg_id x distributor.
 left join wh_stock ws
   on ws.year = k.year and ws.week = k.week and ws.parent_id = d.parent_id
-left join avgs a
-  on a.year = k.year and a.week = k.week and a.pg_id = k.pg_id and a.distributor_id = k.distributor_id
-left join avgs_ibn aibn
-  on aibn.year = k.year and aibn.week = k.week and aibn.pg_id = k.pg_id and aibn.distributor_id = k.distributor_id
