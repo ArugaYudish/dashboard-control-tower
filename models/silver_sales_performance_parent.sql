@@ -7,7 +7,14 @@
    stm/sta/stock dalam satu tabel di grain pg_id x distributor, sehingga count(*)-nya
    identik untuk ketiga sumber dan tidak mencerminkan volume sumber mana pun. Hanya STM
    yang punya kolom timestamp sumber (`upload_date`); v_sta_subdist dan v_stock_dist
-   tidak punya sama sekali. #}
+   tidak punya sama sekali.
+
+   after_commit(...) = transaction: false. Hook ini sengaja jalan SETELAH COMMIT model:
+   di dalam transaksi, dbt sudah me-RENAME tabel target sebelum post_hook, sehingga
+   ACCESS EXCLUSIVE lock di tabel ini ikut tertahan selama tiga scan view sumber di
+   bawah -- seluruh query dashboard ke tabel ini mengantre (LOCK). Watermark tetap
+   hanya bergerak kalau model sukses: hook non-transaksi tidak dijalankan bila build
+   gagal. Tiap hook commit sendiri (autocommit). #}
 {{ config(
     materialized='table',
     pre_hook=[
@@ -47,9 +54,9 @@
       {'columns': ['year','channel','period','week','distributor_id','pg_id']}
     ],
     post_hook=[
-      refresh_integration_watermark('STM',   'spx.v_omset_subdist_weekly_bw', 'tahun', 'week', 'upload_date'),
-      refresh_integration_watermark('STA',   'spx.v_sta_subdist',             'year',  'week'),
-      refresh_integration_watermark('STOCK', 'spx.v_stock_dist',              'year',  'week')
+      after_commit(refresh_integration_watermark('STM',   'spx.v_omset_subdist_weekly_bw', 'tahun', 'week', 'upload_date')),
+      after_commit(refresh_integration_watermark('STA',   'spx.v_sta_subdist',             'year',  'week')),
+      after_commit(refresh_integration_watermark('STOCK', 'spx.v_stock_dist',              'year',  'week'))
     ]
 ) }}
 
