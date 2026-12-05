@@ -7,9 +7,11 @@
         materialized='incremental',
         alias='dim_fcustsls',
         incremental_strategy='append',
+        on_schema_change='append_new_columns',
         pre_hook=[
             "SET LOCAL work_mem = '256MB'",
             "SELECT pg_advisory_xact_lock(hashtext('{{ this }}'))",
+            "ALTER TABLE IF EXISTS {{ this }} ADD COLUMN IF NOT EXISTS upd_date timestamptz NULL",
             "{{ bift_delete_target_periods('tp', default_lookback_periods=2) }}"
         ],
         indexes=[
@@ -106,29 +108,18 @@ combined_staging AS (
     SELECT * FROM m3_staging
 ),
 
-staging_with_max_date AS (
-    SELECT
-        *,
-        MAX(upd_date) OVER (
-            PARTITION BY distributor_id, tahun, periode, source_schema
-        ) AS upd_date_terakhir
-    FROM combined_staging
-),
-
 latest_staging_per_period AS (
-    SELECT DISTINCT ON (distributor_id, tahun, periode, sls_id, cust_id)
+    SELECT DISTINCT ON (source_schema, tahun, periode, distributor_id, sls_id, cust_id)
         *
-    FROM staging_with_max_date
-    WHERE upd_date = upd_date_terakhir
-    ORDER BY 
-        distributor_id,
+    FROM combined_staging
+    ORDER BY
+        source_schema,
         tahun,
         periode,
+        distributor_id,
         sls_id,
         cust_id,
-        upd_date DESC NULLS LAST,
-        _airbyte_extracted_at DESC NULLS LAST,
-        source_schema ASC
+        upd_date DESC NULLS LAST
 )
 
 SELECT 
@@ -173,5 +164,6 @@ SELECT
         WHEN CONCAT(visit1, visit2, visit3, visit4) = 'TYTT' THEN 'Monthly2'
         WHEN CONCAT(visit1, visit2, visit3, visit4) = 'TTYT' THEN 'Monthly3'
         WHEN CONCAT(visit1, visit2, visit3, visit4) = 'TTTY' THEN 'Monthly4'
-    END                                                     AS cycle_kunjungan
+    END                                                     AS cycle_kunjungan,
+    upd_date
 FROM latest_staging_per_period
