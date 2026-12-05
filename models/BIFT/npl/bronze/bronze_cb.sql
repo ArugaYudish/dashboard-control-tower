@@ -110,11 +110,13 @@
                 class_id varchar NULL,
                 class_nm varchar NULL,
                 climit numeric NULL,
-                flag_terminate varchar NULL
+                flag_terminate varchar NULL,
+                upd_date timestamptz NULL
             ) PARTITION BY RANGE (tahun, periode);
 
             ALTER TABLE IF EXISTS bift.bronze_cb
-                ADD COLUMN IF NOT EXISTS flag_terminate varchar NULL;
+                ADD COLUMN IF NOT EXISTS flag_terminate varchar NULL,
+                ADD COLUMN IF NOT EXISTS upd_date timestamptz NULL;
 
             DO $$
             DECLARE
@@ -318,7 +320,8 @@ SELECT
           OR (dfs.tahun = sh.termin_year AND dfs.periode <= sh.termin_period)
         THEN 'N'
         ELSE 'Y'
-    END AS flag_terminate
+    END AS flag_terminate,
+    dfs.upd_date
 FROM {{ ref('dim_fcustsls') }} dfs
 INNER JOIN {{ ref('dim_salesman_hierarchy') }} sh 
     ON dfs.distributor_id = sh.distributor_id
