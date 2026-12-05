@@ -1,5 +1,5 @@
 {%- set ns = namespace() -%}
-{%- do bift_resolve_cycle_window(ns, relation_schema='bift', relation_name='dim_fcustsls', default_lookback_weeks=2) -%}
+{%- do bift_resolve_cycle_window(ns, relation_schema='bift', relation_name='dim_fcustsls', default_lookback_periods=2) -%}
 
 {{
     config(
@@ -10,7 +10,7 @@
         pre_hook=[
             "SET LOCAL work_mem = '256MB'",
             "SELECT pg_advisory_xact_lock(hashtext('{{ this }}'))",
-            "{{ bift_delete_target_periods('tp') }}"
+            "{{ bift_delete_target_periods('tp', default_lookback_periods=2) }}"
         ],
         indexes=[
             {'columns': ['tahun', 'periode', 'distributor_id'], 'type': 'btree'},

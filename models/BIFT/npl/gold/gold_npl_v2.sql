@@ -102,8 +102,9 @@ WITH non_purchasing AS (
     FROM (
         SELECT *
         FROM {{ ref('bronze_cb') }}
+        WHERE COALESCE(flag_terminate, 'N') = 'N'
         {% if ns.filter_periods and (ns.period_pairs | length) > 0 %}
-        WHERE {{ bift_range_predicate(ns.period_pairs, 'tahun', 'periode') }}
+          AND {{ bift_range_predicate(ns.period_pairs, 'tahun', 'periode') }}
         {% endif %}
     ) s
     LEFT JOIN raw_ficom_m2.m_channel_classifications cc

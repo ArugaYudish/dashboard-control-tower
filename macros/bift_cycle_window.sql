@@ -10,7 +10,7 @@
 {%- endmacro %}
 
 
-{% macro bift_resolve_cycle_window(ns, relation_schema=none, relation_name=none, default_lookback_weeks=2) %}
+{% macro bift_resolve_cycle_window(ns, relation_schema=none, relation_name=none, default_lookback_weeks=2, default_lookback_periods=none) %}
     {%- set v_all_periods = var('all_periods', false) -%}
     {%- set v_tahun = _bift_parse_int(var('tahun', none)) -%}
     {%- set v_periode = _bift_parse_int(var('periode', none)) -%}
@@ -19,6 +19,7 @@
     {%- set v_week_start = _bift_parse_int(var('week_start', none), v_week) -%}
     {%- set v_week_end = _bift_parse_int(var('week_end', none), v_week_start) -%}
     {%- set v_lookback_days = _bift_parse_int(var('lookback_days', none)) -%}
+    {%- set v_lookback_periods = _bift_parse_int(var('lookback_periods', none), default_lookback_periods) -%}
     {%- set v_lookback_weeks = _bift_parse_int(var('lookback_weeks', none), default_lookback_weeks) -%}
 
     {%- set ns.filter_periods = true -%}
@@ -116,6 +117,23 @@
                     WHERE cdate::date BETWEEN (CURRENT_DATE - INTERVAL '{{ v_lookback_days }} days')::date AND CURRENT_DATE
                     ORDER BY 1, 2, 3
                 {%- endset -%}
+            {%- elif v_lookback_periods is not none -%}
+                {%- set n_periods = [v_lookback_periods, 1] | max -%}
+                {%- set cycle_sql -%}
+                    WITH target_periods AS (
+                        SELECT DISTINCT year::int AS tahun, period::int AS periode
+                        FROM spx.m_cycle3
+                        WHERE cdate::date <= CURRENT_DATE
+                        ORDER BY 1 DESC, 2 DESC
+                        LIMIT {{ n_periods }}
+                    )
+                    SELECT DISTINCT c.year::int AS tahun, c.period::int AS periode, c.week::int AS week_no
+                    FROM spx.m_cycle3 c
+                    INNER JOIN target_periods tp
+                        ON c.year::int = tp.tahun
+                       AND c.period::int = tp.periode
+                    ORDER BY 1, 2, 3
+                {%- endset -%}
             {%- else -%}
                 {%- set n_weeks = [v_lookback_weeks, 1] | max -%}
                 {%- set cycle_sql -%}
@@ -200,7 +218,7 @@
 {%- endmacro %}
 
 
-{% macro bift_delete_target_periods(mode='tp') %}
+{% macro bift_delete_target_periods(mode='tp', default_lookback_periods=none) %}
     {%- if execute and is_incremental() -%}
         {%- if var('all_periods', false) -%}
             TRUNCATE TABLE {{ this }};
@@ -209,7 +227,7 @@
             {%- set has_data = has_data_res.columns[0].values()[0] if (has_data_res and (has_data_res.rows | length) > 0) else false -%}
             {%- if has_data -%}
                 {%- set ns = namespace() -%}
-                {%- do bift_resolve_cycle_window(ns) -%}
+                {%- do bift_resolve_cycle_window(ns, default_lookback_periods=default_lookback_periods) -%}
                 {%- if ns.filter_periods and mode == 'tp' and (ns.tp_list | length) > 0 -%}
                     DELETE FROM {{ this }}
                     WHERE tahun_periode IN ({{ ns.tp_list | join(', ') }});

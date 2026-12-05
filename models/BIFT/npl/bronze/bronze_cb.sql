@@ -1,5 +1,5 @@
 {%- set ns = namespace() -%}
-{%- do bift_resolve_cycle_window(ns, relation_schema='bift', relation_name='bronze_cb', default_lookback_weeks=2) -%}
+{%- do bift_resolve_cycle_window(ns, relation_schema='bift', relation_name='bronze_cb', default_lookback_periods=2) -%}
 
 {%- set tp_csv = ns.tp_list | join(', ') -%}
 
@@ -109,8 +109,12 @@
                 last_type varchar NULL,
                 class_id varchar NULL,
                 class_nm varchar NULL,
-                climit numeric NULL
+                climit numeric NULL,
+                flag_terminate varchar NULL
             ) PARTITION BY RANGE (tahun, periode);
+
+            ALTER TABLE IF EXISTS bift.bronze_cb
+                ADD COLUMN IF NOT EXISTS flag_terminate varchar NULL;
 
             DO $$
             DECLARE
@@ -138,7 +142,7 @@
                 EXECUTE 'CREATE TABLE IF NOT EXISTS bift.bronze_cb_default PARTITION OF bift.bronze_cb DEFAULT;';
             END $$;
             """,
-            "{{ bift_delete_target_periods('yp') }}"
+            "{{ bift_delete_target_periods('yp', default_lookback_periods=2) }}"
         ],
         indexes=[
           {'columns': ['tahun', 'periode', 'distributor_id', 'cust_id'],         'type': 'btree'},
@@ -307,16 +311,18 @@ SELECT
     cwl.last_type,
     cwl.class_id,
     cwl.class_nm,
-    cwl.climit
+    cwl.climit,
+    CASE
+        WHEN sh.termin_year IS NULL
+          OR dfs.tahun < sh.termin_year
+          OR (dfs.tahun = sh.termin_year AND dfs.periode <= sh.termin_period)
+        THEN 'N'
+        ELSE 'Y'
+    END AS flag_terminate
 FROM {{ ref('dim_fcustsls') }} dfs
 INNER JOIN {{ ref('dim_salesman_hierarchy') }} sh 
     ON dfs.distributor_id = sh.distributor_id
    AND dfs.sls_id         = sh.sls_id
-   AND (
-        sh.termin_year IS NULL
-        OR dfs.tahun < sh.termin_year
-        OR (dfs.tahun = sh.termin_year AND dfs.periode <= sh.termin_period)
-   )
 LEFT JOIN {{ ref('dim_group_channel') }} dgc
     ON dfs.channel_id = dgc.channel_id
    AND sh.source_schema = dgc.source_schema

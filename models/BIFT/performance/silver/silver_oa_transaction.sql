@@ -45,8 +45,9 @@ WITH bronze_cb_distinct AS (
         latitude,
         longitude
     FROM {{ ref('bronze_cb') }}
+    WHERE COALESCE(flag_terminate, 'N') = 'N'
     {% if ns.filter_periods and (ns.period_pairs | length) > 0 %}
-    WHERE {{ bift_range_predicate(ns.period_pairs, 'tahun', 'periode') }}
+      AND {{ bift_range_predicate(ns.period_pairs, 'tahun', 'periode') }}
     {% endif %}
     ORDER BY tahun, periode, distributor_id, cust_id
 ),
