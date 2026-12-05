@@ -109,17 +109,17 @@ combined_staging AS (
 ),
 
 latest_staging_per_period AS (
-    SELECT DISTINCT ON (source_schema, tahun, periode, distributor_id, sls_id, cust_id)
+    SELECT DISTINCT ON (tahun, periode, distributor_id, sls_id, cust_id)
         *
     FROM combined_staging
     ORDER BY
-        source_schema,
         tahun,
         periode,
         distributor_id,
         sls_id,
         cust_id,
-        upd_date DESC NULLS LAST
+        upd_date DESC NULLS LAST,
+        source_schema ASC
 )
 
 SELECT 
