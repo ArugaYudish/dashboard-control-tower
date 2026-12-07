@@ -14,6 +14,11 @@
         on_schema_change = 'append_new_columns',
         pre_hook = [
             "SET LOCAL work_mem = '256MB'",
+            """
+            ALTER TABLE IF EXISTS bift.gold_grading_performance_summary
+                ADD COLUMN IF NOT EXISTS mapping_status varchar NULL,
+                ADD COLUMN IF NOT EXISTS is_unmapped integer NULL;
+            """,
             "{{ bift_delete_periods_generic('year', 'period', 2) }}"
         ],
         indexes = [
@@ -21,7 +26,8 @@
             {'columns': ['report_date']},
             {'columns': ['distributor_id', 'sls_id', 'outlet_id']},
             {'columns': ['pcode']},
-            {'columns': ['grade']}
+            {'columns': ['grade']},
+            {'columns': ['mapping_status', 'is_unmapped']}
         ]
     )
 }}
@@ -39,11 +45,15 @@ pstart AS (
 ),
 rng AS (SELECT MIN(cdate) AS d1, MAX(cdate) AS d2 FROM cal),
 
--- OUTLET + HIERARKI + ATRIBUT: 1 baris per periode x salesman x outlet
+-- ========== LAPIS 1: MASTER CB RESMI (untuk denominator cb_rows & prioritas utama act) ==========
 cb AS (
-    SELECT DISTINCT ON (tahun, periode, distributor_id, sls_id, cust_id)
-        tahun::numeric AS yr, periode::numeric AS per,
-        distributor_id, sls_id, cust_id AS outlet_id,
+    SELECT DISTINCT ON (tahun, periode, TRIM(distributor_id), TRIM(sls_id), TRIM(cust_id))
+        tahun::numeric AS yr,
+        periode::numeric AS per,
+        TRIM(distributor_id)::varchar AS distributor_id,
+        TRIM(sls_id)::varchar AS sls_id,
+        TRIM(cust_id)::varchar AS outlet_id,
+        flag_terminate,
         source_schema, gdiv_id, gdiv_nm,
         sd_id, sd_nm, nsm_id, nsm_nm, grsm_id, grsm_nm, rsm_id, rsm_nm, ss_id, ss_nm,
         distributor_nm, sls_nm, cust_nm, kabupaten_name AS city,
@@ -51,12 +61,79 @@ cb AS (
         gsalesforce1_id AS gsalesforce_id, gsalesforce1_nm AS gsalesforce_nm,
         group_channel_id, group_channel_nm
     FROM {{ ref('bronze_cb') }}
-    WHERE flag_terminate = 'N' AND tahun >= {{ min_year }}
+    WHERE tahun >= {{ min_year }}
     {% if use_pf %} AND {{ bift_range_predicate(ns.period_pairs, 'tahun', 'periode') }} {% endif %}
-    ORDER BY tahun, periode, distributor_id, sls_id, cust_id,
+    ORDER BY tahun, periode, TRIM(distributor_id), TRIM(sls_id), TRIM(cust_id),
+             (COALESCE(flag_terminate, 'N') = 'N') DESC,
              upd_date DESC NULLS LAST, gdiv_id
 ),
--- atribut salesman per periode (untuk baris TARGET)
+
+-- ========== LAPIS 2: FALLBACK KE DIM_FCUSTSLS (menyelamatkan data yang terfilter di bronze_cb) ==========
+dist_schema_map AS (
+    SELECT DISTINCT TRIM(distributor_id)::varchar AS distributor_id, source_schema
+    FROM {{ ref('dim_salesman_hierarchy') }}
+    WHERE source_schema IS NOT NULL
+),
+fcust_fb AS (
+    SELECT DISTINCT ON (dfs.tahun, dfs.periode, TRIM(dfs.distributor_id), TRIM(dfs.sls_id), TRIM(dfs.cust_id))
+        dfs.tahun::numeric AS yr,
+        dfs.periode::numeric AS per,
+        TRIM(dfs.distributor_id)::varchar AS distributor_id,
+        TRIM(dfs.sls_id)::varchar AS sls_id,
+        TRIM(dfs.cust_id)::varchar AS outlet_id,
+        COALESCE(sh.source_schema, dsm.source_schema) AS source_schema,
+        sh.gdiv_id, sh.gdiv_nm,
+        sh.sd_id, sh.sd_nm, sh.nsm_id, sh.nsm_nm, sh.grsm_id, sh.grsm_nm,
+        sh.rsm_id, sh.rsm_nm, sh.ss_id, sh.ss_nm,
+        sh.distributor_nm, sh.sls_nm,
+        dfs.salesforce_id, mmgs.salesforce_nm,
+        mmgs.gsalesforce1_id AS gsalesforce_id, mmgs.gsalesforce1_nm AS gsalesforce_nm,
+        dgc.group_channel_id, dgc.group_channel_nm
+    FROM {{ ref('dim_fcustsls') }} dfs
+    LEFT JOIN {{ ref('dim_salesman_hierarchy') }} sh
+        ON TRIM(dfs.distributor_id) = TRIM(sh.distributor_id)
+       AND TRIM(dfs.sls_id)         = TRIM(sh.sls_id)
+    LEFT JOIN dist_schema_map dsm
+        ON TRIM(dfs.distributor_id) = dsm.distributor_id
+    LEFT JOIN {{ ref('dim_group_channel') }} dgc
+        ON dfs.channel_id = dgc.channel_id
+       AND COALESCE(sh.source_schema, dsm.source_schema) = dgc.source_schema
+    LEFT JOIN {{ ref('dim_mapping_group_salesforce') }} mmgs
+        ON dfs.salesforce_id = mmgs.salesforce_id
+       AND COALESCE(sh.source_schema, dsm.source_schema) = mmgs.source_schema
+    WHERE dfs.tahun >= {{ min_year }}
+    {% if use_pf %} AND {{ bift_range_predicate(ns.period_pairs, 'dfs.tahun', 'dfs.periode') }} {% endif %}
+    ORDER BY dfs.tahun, dfs.periode, TRIM(dfs.distributor_id), TRIM(dfs.sls_id), TRIM(dfs.cust_id),
+             (dfs.flag_aktif = 'Y') DESC, dfs.upd_date DESC NULLS LAST
+),
+
+-- ========== LAPIS 3: FALLBACK SALESMAN & CUSTOMER TERPISAH (menyelamatkan NOO & beda salesman) ==========
+sls_fb AS (
+    SELECT DISTINCT ON (TRIM(distributor_id), TRIM(sls_id))
+        TRIM(distributor_id)::varchar AS distributor_id,
+        TRIM(sls_id)::varchar AS sls_id,
+        source_schema, gdiv_id, gdiv_nm,
+        sd_id, sd_nm, nsm_id, nsm_nm, grsm_id, grsm_nm, rsm_id, rsm_nm, ss_id, ss_nm,
+        distributor_nm, sls_nm, salesforce_id, salesforce_nm, gsalesforce_id, gsalesforce_nm
+    FROM {{ ref('dim_salesman_hierarchy') }}
+    ORDER BY TRIM(distributor_id), TRIM(sls_id), (termin_year IS NULL) DESC, gdiv_id
+),
+cust_fb AS (
+    SELECT DISTINCT ON (TRIM(f.subdist_id), TRIM(f.custno))
+        TRIM(f.subdist_id)::varchar AS distributor_id,
+        TRIM(f.custno)::varchar AS outlet_id,
+        f.custname AS cust_nm,
+        dl.kabupaten_name AS city
+    FROM {{ ref('dim_customer') }} f
+    LEFT JOIN {{ ref('dim_lokasi') }} dl
+        ON f.prop_id = dl.provinsi_code
+       AND f.kab_id  = dl.kabupaten_code
+       AND f.kec_id  = dl.kecamatan_code
+       AND f.kel_id  = dl.kelurahan_code
+    ORDER BY TRIM(f.subdist_id), TRIM(f.custno)
+),
+
+-- atribut salesman per periode (untuk baris TARGET, prioritas dari CB lalu fallback ke sls_fb)
 sls_cb AS (
     SELECT DISTINCT ON (yr, per, distributor_id, sls_id)
         yr, per, distributor_id, sls_id, source_schema, gdiv_id, gdiv_nm,
@@ -67,25 +144,32 @@ sls_cb AS (
 ),
 
 pg AS (
-    SELECT DISTINCT ON (pcode) pcode::varchar AS pcode, pcode_nm, subbrand_id, subbrand_nm,
-           cat_id, cat_nm, div_id, div_nm
-    FROM {{ ref('dim_product') }} ORDER BY pcode
+    SELECT DISTINCT ON (TRIM(pcode))
+        TRIM(pcode)::varchar AS pcode, pcode_nm, subbrand_id, subbrand_nm,
+        cat_id, cat_nm, div_id, div_nm
+    FROM {{ ref('dim_product') }} ORDER BY TRIM(pcode)
 ),
 
 -- IR: detail dijumlah dulu per key, baru override manual (anti overcount)
 ir_raw AS (
-    SELECT distributor_id::varchar AS distributor_id, sls_id::varchar AS sls_id,
-           outlet_id::varchar AS outlet_id, kode_ap::varchar AS kode_ap,
-           COALESCE(pcode::varchar, '') AS pcode, visit_date::date AS visit_date,
+    SELECT TRIM(distributor_id)::varchar AS distributor_id,
+           TRIM(sls_id)::varchar AS sls_id,
+           TRIM(outlet_id)::varchar AS outlet_id,
+           TRIM(kode_ap)::varchar AS kode_ap,
+           COALESCE(TRIM(pcode)::varchar, '') AS pcode,
+           visit_date::date AS visit_date,
            SUM(COALESCE(count_facing::integer, 0)) AS count_facing
     FROM bift.bronze_rcall_avis_d
     WHERE visit_date::date BETWEEN (SELECT d1 FROM rng) AND (SELECT d2 FROM rng)
     GROUP BY 1, 2, 3, 4, 5, 6
 ),
 ir_manual AS (
-    SELECT distributor_id::varchar AS distributor_id, sls_id::varchar AS sls_id,
-           outlet_id::varchar AS outlet_id, kode_ap::varchar AS kode_ap,
-           COALESCE(pcode::varchar, '') AS pcode, visit_date::date AS visit_date,
+    SELECT TRIM(distributor_id)::varchar AS distributor_id,
+           TRIM(sls_id)::varchar AS sls_id,
+           TRIM(outlet_id)::varchar AS outlet_id,
+           TRIM(kode_ap)::varchar AS kode_ap,
+           COALESCE(TRIM(pcode)::varchar, '') AS pcode,
+           visit_date::date AS visit_date,
            MAX(count_facing::integer) AS count_facing
     FROM bift.bronze_rcall_avis_manual
     WHERE visit_date::date BETWEEN (SELECT d1 FROM rng) AND (SELECT d2 FROM rng)
@@ -108,8 +192,10 @@ ir_outlet_day AS (
 
 -- SALES: group sekali dari sumber, tanpa join produk/hierarki
 sales_pcode AS (
-    SELECT subdist_id::varchar AS distributor_id, slsno::varchar AS sls_id,
-           custno::varchar AS outlet_id, pcode::varchar AS pcode,
+    SELECT TRIM(subdist_id)::varchar AS distributor_id,
+           TRIM(slsno)::varchar AS sls_id,
+           TRIM(custno)::varchar AS outlet_id,
+           TRIM(pcode)::varchar AS pcode,
            COALESCE(inv_date, ord_date)::date AS sales_date,
            SUM(inv_qty) AS inv_qty, SUM(inv_val) AS inv_val
     FROM {{ ref('vfsales_det') }}
@@ -135,13 +221,16 @@ sales_outlet_day AS (
 
 -- GRADING: best grade per outlet-hari (banding menimpa)
 gr_visit AS (
-    SELECT DISTINCT distributor_id::varchar AS distributor_id, sls_id::varchar AS sls_id,
-           outlet_id::varchar AS outlet_id, visit_date::date AS visit_date
+    SELECT DISTINCT TRIM(distributor_id)::varchar AS distributor_id,
+           TRIM(sls_id)::varchar AS sls_id,
+           TRIM(outlet_id)::varchar AS outlet_id,
+           visit_date::date AS visit_date
     FROM bift.bronze_grading_ir
     WHERE visit_date::date BETWEEN (SELECT d1 FROM rng) AND (SELECT d2 FROM rng)
 ),
 gr_daily AS (
-    SELECT g.distributor_id::varchar AS distributor_id, g.outlet_id::varchar AS outlet_id,
+    SELECT TRIM(g.distributor_id)::varchar AS distributor_id,
+           TRIM(g.outlet_id)::varchar AS outlet_id,
            g.visit_date::date AS visit_date,
            CASE
                WHEN bool_or(COALESCE(b.grade::varchar, g.grade::varchar) = 'A') THEN 'A'
@@ -153,18 +242,19 @@ gr_daily AS (
            MAX(COALESCE(b.kode_ap::varchar, g.kode_ap::varchar)) AS kode_ap
     FROM bift.bronze_grading_ir g
     LEFT JOIN bift.bronze_grading_banding b
-        ON g.distributor_id::varchar = b.distributor_id::varchar
-       AND g.outlet_id::varchar = b.outlet_id::varchar
-       AND g.sls_id::varchar = b.sls_id::varchar
-       AND g.kode_ap::varchar = b.kode_ap::varchar
-       AND g.visit_date::date = b.visit_date::date
+        ON TRIM(g.distributor_id)::varchar = TRIM(b.distributor_id)::varchar
+       AND TRIM(g.outlet_id)::varchar      = TRIM(b.outlet_id)::varchar
+       AND TRIM(g.sls_id)::varchar         = TRIM(b.sls_id)::varchar
+       AND TRIM(g.kode_ap)::varchar        = TRIM(b.kode_ap)::varchar
+       AND g.visit_date::date              = b.visit_date::date
     WHERE g.visit_date::date BETWEEN (SELECT d1 FROM rng) AND (SELECT d2 FROM rng)
     GROUP BY 1, 2, 3
 ),
 
 -- NMRC: level salesman-hari
 nmrc AS (
-    SELECT distributor_id::varchar AS distributor_id, sls_id::varchar AS sls_id,
+    SELECT TRIM(distributor_id)::varchar AS distributor_id,
+           TRIM(sls_id)::varchar AS sls_id,
            tgl::date AS d,
            MAX(tgt_call::numeric) AS tgt_call, MAX(tcall_glb::numeric) AS tcall_glb,
            MAX(rcall_kpl::numeric) AS rcall_kpl, MAX(ec_kpl::numeric) AS ec_kpl
@@ -185,22 +275,38 @@ bb AS (
 -- ========== TIPE BARIS 1: AKTIVITAS ==========
 act AS (
     SELECT
-        cb.source_schema,
-        COALESCE(cb.gdiv_id, 'UNKNOWN_GDIV') AS gdiv_id,
-        cb.gdiv_nm,
+        COALESCE(cb.source_schema, fcb.source_schema, sfb.source_schema, 'UNMAPPED') AS source_schema,
+        COALESCE(cb.gdiv_id, fcb.gdiv_id, sfb.gdiv_id, 'UNKNOWN_GDIV') AS gdiv_id,
+        COALESCE(cb.gdiv_nm, fcb.gdiv_nm, sfb.gdiv_nm, 'UNKNOWN / UNMAPPED') AS gdiv_nm,
         c.yr AS year, c.per AS period, c.wk AS week,
         b.d AS report_date,
         COALESCE(ir.visit_date, gst.visit_date) AS visit_date,
         sal.sales_date AS inv_date,
-        cb.sd_id, cb.sd_nm, cb.nsm_id, cb.nsm_nm, cb.grsm_id, cb.grsm_nm,
-        cb.rsm_id, cb.rsm_nm, cb.ss_id, cb.ss_nm,
-        b.distributor_id, cb.distributor_nm,
-        b.outlet_id, cb.cust_nm, cb.city,
-        b.sls_id, COALESCE(cb.sls_nm, 'UNKNOWN / UNMAPPED') AS sls_nm,
+        COALESCE(cb.sd_id, fcb.sd_id, sfb.sd_id) AS sd_id,
+        COALESCE(cb.sd_nm, fcb.sd_nm, sfb.sd_nm) AS sd_nm,
+        COALESCE(cb.nsm_id, fcb.nsm_id, sfb.nsm_id) AS nsm_id,
+        COALESCE(cb.nsm_nm, fcb.nsm_nm, sfb.nsm_nm) AS nsm_nm,
+        COALESCE(cb.grsm_id, fcb.grsm_id, sfb.grsm_id) AS grsm_id,
+        COALESCE(cb.grsm_nm, fcb.grsm_nm, sfb.grsm_nm) AS grsm_nm,
+        COALESCE(cb.rsm_id, fcb.rsm_id, sfb.rsm_id) AS rsm_id,
+        COALESCE(cb.rsm_nm, fcb.rsm_nm, sfb.rsm_nm) AS rsm_nm,
+        COALESCE(cb.ss_id, fcb.ss_id, sfb.ss_id) AS ss_id,
+        COALESCE(cb.ss_nm, fcb.ss_nm, sfb.ss_nm) AS ss_nm,
+        b.distributor_id,
+        COALESCE(cb.distributor_nm, fcb.distributor_nm, sfb.distributor_nm) AS distributor_nm,
+        b.outlet_id,
+        COALESCE(cb.cust_nm, cfb.cust_nm, 'UNKNOWN / UNMAPPED') AS cust_nm,
+        COALESCE(cb.city, cfb.city, 'UNKNOWN / UNMAPPED') AS city,
+        b.sls_id,
+        COALESCE(cb.sls_nm, fcb.sls_nm, sfb.sls_nm, 'UNKNOWN / UNMAPPED') AS sls_nm,
         NULLIF(b.pcode_key, '') AS pcode,
         pg.pcode_nm, pg.subbrand_id, pg.subbrand_nm, pg.cat_id, pg.cat_nm,
-        cb.salesforce_id, cb.salesforce_nm, cb.gsalesforce_id, cb.gsalesforce_nm,
-        cb.group_channel_id, cb.group_channel_nm,
+        COALESCE(cb.salesforce_id, fcb.salesforce_id, sfb.salesforce_id) AS salesforce_id,
+        COALESCE(cb.salesforce_nm, fcb.salesforce_nm, sfb.salesforce_nm) AS salesforce_nm,
+        COALESCE(cb.gsalesforce_id, fcb.gsalesforce_id, sfb.gsalesforce_id) AS gsalesforce_id,
+        COALESCE(cb.gsalesforce_nm, fcb.gsalesforce_nm, sfb.gsalesforce_nm) AS gsalesforce_nm,
+        COALESCE(cb.group_channel_id, fcb.group_channel_id) AS group_channel_id,
+        COALESCE(cb.group_channel_nm, fcb.group_channel_nm) AS group_channel_nm,
         pg.div_id, pg.div_nm,
         COALESCE(gst.final_grade, 'UNVISITED / UNGRADED') AS grade,
         COALESCE(ir.kode_ap, gst.kode_ap, 'N/A') AS kode_ap,
@@ -226,12 +332,39 @@ act AS (
             WHEN COALESCE(sal.inv_qty, 0) > 0
                 THEN '3. Tidak Ada di Tabel IR & Ada Transaksi (Uncovered Sales)'
             ELSE '5. Grading Only (tanpa produk)'
-        END AS anomaly_status
+        END AS anomaly_status,
+        CASE
+            WHEN cb.outlet_id IS NOT NULL THEN 'MAPPED_CB'
+            WHEN fcb.outlet_id IS NOT NULL THEN 'FALLBACK_FCUSTSLS'
+            WHEN sfb.sls_id IS NOT NULL OR cfb.outlet_id IS NOT NULL THEN 'FALLBACK_MASTER'
+            ELSE 'UNMAPPED'
+        END AS mapping_status,
+        CASE
+            WHEN cb.outlet_id IS NULL
+             AND fcb.outlet_id IS NULL
+             AND sfb.sls_id IS NULL
+             AND cfb.outlet_id IS NULL
+            THEN 1 ELSE 0
+        END AS is_unmapped
     FROM bb b
     JOIN cal c ON b.d = c.cdate
-    LEFT JOIN cb ON cb.yr = c.yr AND cb.per = c.per
-                AND cb.distributor_id = b.distributor_id
-                AND cb.sls_id = b.sls_id AND cb.outlet_id = b.outlet_id
+    LEFT JOIN cb
+        ON cb.yr = c.yr AND cb.per = c.per
+       AND cb.distributor_id = b.distributor_id
+       AND cb.sls_id = b.sls_id AND cb.outlet_id = b.outlet_id
+    LEFT JOIN fcust_fb fcb
+        ON cb.outlet_id IS NULL
+       AND fcb.yr = c.yr AND fcb.per = c.per
+       AND fcb.distributor_id = b.distributor_id
+       AND fcb.sls_id = b.sls_id AND fcb.outlet_id = b.outlet_id
+    LEFT JOIN sls_fb sfb
+        ON COALESCE(cb.sls_nm, fcb.sls_nm) IS NULL
+       AND sfb.distributor_id = b.distributor_id
+       AND sfb.sls_id = b.sls_id
+    LEFT JOIN cust_fb cfb
+        ON cb.cust_nm IS NULL
+       AND cfb.distributor_id = b.distributor_id
+       AND cfb.outlet_id = b.outlet_id
     LEFT JOIN pg ON pg.pcode = NULLIF(b.pcode_key, '')
     LEFT JOIN sales_cls sal
         ON sal.distributor_id = b.distributor_id AND sal.sls_id = b.sls_id
@@ -250,7 +383,9 @@ act AS (
 -- ========== TIPE BARIS 2: CB (DENOMINATOR) ==========
 cb_rows AS (
     SELECT
-        cb.source_schema, COALESCE(cb.gdiv_id, 'UNKNOWN_GDIV'), cb.gdiv_nm,
+        COALESCE(cb.source_schema, 'UNMAPPED'),
+        COALESCE(cb.gdiv_id, 'UNKNOWN_GDIV'),
+        cb.gdiv_nm,
         p.yr, p.per, p.first_wk,
         p.period_start, NULL::date, NULL::date,
         cb.sd_id, cb.sd_nm, cb.nsm_id, cb.nsm_nm, cb.grsm_id, cb.grsm_nm,
@@ -267,24 +402,34 @@ cb_rows AS (
         0, 0, 0, 0,
         0,
         0, 0, 0, 0, 0, 0,
-        'CB'
+        'CB',
+        'MAPPED_CB',
+        0
     FROM cb
     JOIN pstart p ON p.yr = cb.yr AND p.per = cb.per
+    -- default: semua CB masuk. Untuk hanya yang aktif: --vars '{cb_only_active: true}'
+    {% if var('cb_only_active', false) %} WHERE COALESCE(cb.flag_terminate, 'N') = 'N' {% endif %}
 ),
 
 -- ========== TIPE BARIS 3: TARGET CALL (1 baris per salesman-hari) ==========
 target_rows AS (
     SELECT
-        s.source_schema, COALESCE(s.gdiv_id, 'UNKNOWN_GDIV'), s.gdiv_nm,
+        COALESCE(s.source_schema, sfb.source_schema, 'UNMAPPED'),
+        COALESCE(s.gdiv_id, sfb.gdiv_id, 'UNKNOWN_GDIV'),
+        COALESCE(s.gdiv_nm, sfb.gdiv_nm, 'UNKNOWN / UNMAPPED'),
         c.yr, c.per, c.wk,
         n.d, NULL::date, NULL::date,
-        s.sd_id, s.sd_nm, s.nsm_id, s.nsm_nm, s.grsm_id, s.grsm_nm,
-        s.rsm_id, s.rsm_nm, s.ss_id, s.ss_nm,
-        n.distributor_id, s.distributor_nm,
+        COALESCE(s.sd_id, sfb.sd_id), COALESCE(s.sd_nm, sfb.sd_nm),
+        COALESCE(s.nsm_id, sfb.nsm_id), COALESCE(s.nsm_nm, sfb.nsm_nm),
+        COALESCE(s.grsm_id, sfb.grsm_id), COALESCE(s.grsm_nm, sfb.grsm_nm),
+        COALESCE(s.rsm_id, sfb.rsm_id), COALESCE(s.rsm_nm, sfb.rsm_nm),
+        COALESCE(s.ss_id, sfb.ss_id), COALESCE(s.ss_nm, sfb.ss_nm),
+        n.distributor_id, COALESCE(s.distributor_nm, sfb.distributor_nm),
         NULL::varchar, NULL::varchar, NULL::varchar,
-        n.sls_id, COALESCE(s.sls_nm, 'UNKNOWN / UNMAPPED'),
+        n.sls_id, COALESCE(s.sls_nm, sfb.sls_nm, 'UNKNOWN / UNMAPPED'),
         NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar,
-        s.salesforce_id, s.salesforce_nm, s.gsalesforce_id, s.gsalesforce_nm,
+        COALESCE(s.salesforce_id, sfb.salesforce_id), COALESCE(s.salesforce_nm, sfb.salesforce_nm),
+        COALESCE(s.gsalesforce_id, sfb.gsalesforce_id), COALESCE(s.gsalesforce_nm, sfb.gsalesforce_nm),
         NULL::varchar, NULL::varchar,
         NULL::varchar, NULL::varchar,
         'UNVISITED / UNGRADED', 'N/A', 0,
@@ -292,12 +437,21 @@ target_rows AS (
         n.tgt_call, n.tcall_glb, n.rcall_kpl, n.ec_kpl,
         0,
         0, 0, 0, 0, 0, 0,
-        'TARGET'
+        'TARGET',
+        CASE
+            WHEN s.sls_id IS NOT NULL THEN 'MAPPED_CB'
+            WHEN sfb.sls_id IS NOT NULL THEN 'FALLBACK_MASTER'
+            ELSE 'UNMAPPED'
+        END,
+        CASE WHEN s.sls_id IS NULL AND sfb.sls_id IS NULL THEN 1 ELSE 0 END
     FROM nmrc n
     JOIN cal c ON n.d = c.cdate
     LEFT JOIN sls_cb s
         ON s.yr = c.yr AND s.per = c.per
        AND s.distributor_id = n.distributor_id AND s.sls_id = n.sls_id
+    LEFT JOIN sls_fb sfb
+        ON s.sls_id IS NULL
+       AND sfb.distributor_id = n.distributor_id AND sfb.sls_id = n.sls_id
 )
 
 SELECT * FROM act
