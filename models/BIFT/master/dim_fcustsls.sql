@@ -22,6 +22,14 @@
     )
 }}
 
+{%- set use_staging = var('all_periods', false)
+    or (_bift_parse_int(var('periode', none)) is not none)
+    or (_bift_parse_int(var('week', none)) is not none)
+    or (_bift_parse_int(var('week_start', none)) is not none)
+    or (not is_incremental())
+    or (not ns.filter_periods) -%}
+{%- set fcustsls_table = 'v_fcustsls_staging' if use_staging else 'm_fcustsls' -%}
+
 WITH m1_staging AS (
     SELECT 
         'm1' AS source_schema,
@@ -29,7 +37,7 @@ WITH m1_staging AS (
         gc.channel_nm,
         NULL::varchar AS group_channel_id,
         NULL::varchar AS group_channel_nm
-    FROM raw_ficom_m1.v_fcustsls_staging f
+    FROM raw_ficom_m1.{{ fcustsls_table }} f
     INNER JOIN (
         SELECT DISTINCT ON (channel_id) channel_id, channel_nm
         FROM raw_ficom_m1.m_group_channels
@@ -55,7 +63,7 @@ m2_staging AS (
         gc.channel_nm,
         NULL::varchar AS group_channel_id,
         NULL::varchar AS group_channel_nm
-    FROM raw_ficom_m2.v_fcustsls_staging f
+    FROM raw_ficom_m2.{{ fcustsls_table }} f
     INNER JOIN (
         SELECT DISTINCT ON (channel_id) channel_id, channel_nm
         FROM raw_ficom_m2.m_group_channels
@@ -81,7 +89,7 @@ m3_staging AS (
         gc.channel_nm,
         NULL::varchar AS group_channel_id,
         NULL::varchar AS group_channel_nm
-    FROM raw_ficom_m3.v_fcustsls_staging f
+    FROM raw_ficom_m3.{{ fcustsls_table }} f
     INNER JOIN (
         SELECT DISTINCT ON (channel_id) channel_id, channel_nm
         FROM raw_ficom_m3.m_group_channels
