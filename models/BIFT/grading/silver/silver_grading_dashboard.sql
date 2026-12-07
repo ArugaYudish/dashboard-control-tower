@@ -25,7 +25,7 @@ WITH latest_fcustsls AS (
             PARTITION BY distributor_id::varchar, cust_id::varchar 
             ORDER BY tahun DESC, periode DESC
         ) AS rn
-    FROM bift.bronze_fcustsls_staging
+    FROM bift.dim_fcustsls
 ),
 
 -- 1. ANCHOR HIERARKI SALESMAN M3
@@ -39,7 +39,7 @@ cte_m3_hierarchy AS (
         h.grsm_id, h.grsm_nm,
         h.rsm_id, h.rsm_nm,
         h.ss_id, h.ss_nm
-    FROM bift.bronze_salesman_hierarchy h
+    FROM bift.dim_salesman_hierarchy h
     LEFT JOIN bift.dim_salesman ms
         ON h.sls_id::varchar = ms.sls_id::varchar
        AND h.distributor_id::varchar = ms.distributor_id::varchar
@@ -138,7 +138,7 @@ cte_sales_item AS (
         MAX(s.slsfc_id::varchar) AS salesforce_id, 
         SUM(COALESCE(s.inv_qty::numeric, 0)) AS total_inv_qty,
         SUM(COALESCE(s.inv_val::numeric, 0)) AS total_inv_val
-    FROM raw_ho.vfsales_det s
+    FROM spx.vfsales_det s
     INNER JOIN cte_m3_hierarchy h 
         ON s.slsno::varchar = h.sls_id AND s.subdist_id::varchar = h.distributor_id
     LEFT JOIN spx.m_cycle3 c ON s.inv_date::date = c.cdate::date
@@ -204,8 +204,8 @@ SELECT
     act.distributor_id,
     md.distributor_nm,
     act.outlet_id,
-    mc.cust_nm,
-    mc.city,
+    mc.custname,
+    mc.ccity1,
     
     -- 3. PRODUCT & SUBBRAND HIERARCHY
     act.pcode,
@@ -277,7 +277,7 @@ LEFT JOIN bift.dim_mapping_subbrand mms
 
 -- MASTER DISTRIBUTOR & CUSTOMER
 LEFT JOIN bift.dim_distributor md ON act.distributor_id = md.distributor_id::varchar
-LEFT JOIN bift.dim_customer mc ON act.distributor_id = mc.distributor_id::varchar AND act.outlet_id = mc.cust_id::varchar
+LEFT JOIN bift.dim_customer mc ON act.distributor_id = mc.subdist_id::varchar AND act.outlet_id = mc.custno::varchar
 
 -- STAGING OUTLET
 LEFT JOIN latest_fcustsls vfs 

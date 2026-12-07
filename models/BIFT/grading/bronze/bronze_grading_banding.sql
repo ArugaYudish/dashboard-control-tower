@@ -23,7 +23,7 @@ with source_m2 as (
     where visit_date >= '2026-03-01'
     {% if is_incremental() %}
         -- Sinkron dengan window 14 hari view source
-        and last_update >= CURRENT_DATE - INTERVAL '14 DAY'
+        and last_update >= CURRENT_DATE - INTERVAL '40 DAY'
     {% endif %}
 
 ),
@@ -37,7 +37,7 @@ source_m3 as (
     where visit_date >= '2026-03-01'
     {% if is_incremental() %}
         -- Sinkron dengan window 14 hari view source
-        and last_update >= CURRENT_DATE - INTERVAL '14 DAY'
+        and last_update >= CURRENT_DATE - INTERVAL '40 DAY'
     {% endif %}
 
 ),
