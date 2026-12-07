@@ -264,3 +264,22 @@
         {%- endif -%}
     {%- endif -%}
 {% endmacro %}
+
+{% macro bift_delete_periods_generic(year_col='year', period_col='period', default_lookback_periods=2) %}
+    {%- if execute and is_incremental() -%}
+        {%- if var('all_periods', false) -%}
+            TRUNCATE TABLE {{ this }};
+        {%- else -%}
+            {%- set ns = namespace() -%}
+            {%- do bift_resolve_cycle_window(ns, default_lookback_periods=default_lookback_periods) -%}
+            {%- if ns.filter_periods and (ns.period_pairs | length) > 0 -%}
+                DELETE FROM {{ this }}
+                WHERE ({{ year_col }}, {{ period_col }}) IN (
+                    {%- for p in ns.period_pairs -%}
+                    ({{ p[0] }}, {{ p[1] }}){% if not loop.last %}, {% endif %}
+                    {%- endfor -%}
+                );
+            {%- endif -%}
+        {%- endif -%}
+    {%- endif -%}
+{% endmacro %}

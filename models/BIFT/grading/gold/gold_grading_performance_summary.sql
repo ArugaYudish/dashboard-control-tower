@@ -1,40 +1,24 @@
-{% set start_date %}
-    {% if var('start_date', none) is not none %}
-        '{{ var("start_date") }}'::date
-    {% elif is_incremental() %}
-        COALESCE((SELECT MAX(report_date) - INTERVAL '7 days' FROM {{ this }}), '2026-05-01'::date)::date
-    {% else %}
-        '2026-05-01'::date
-    {% endif %}
-{% endset %}
-
-{% set end_date %}
-    {% if var('end_date', none) is not none %}
-        '{{ var("end_date") }}'::date
-    {% else %}
-        CURRENT_DATE::date
-    {% endif %}
-{% endset %}
+{%- set ns = namespace() -%}
+{%- do bift_resolve_cycle_window(ns, relation_schema='bift', relation_name='gold_grading_performance_summary', default_lookback_periods=2) -%}
+{%- set min_year = var('min_year', 2026) -%}
+{#- filter periode: saat incremental, atau build awal yang diberi --vars periode -#}
+{%- set use_pf = ns.filter_periods and (ns.period_pairs | length) > 0
+                 and (is_incremental() or var('periode', none) is not none) -%}
 
 {{
     config(
         materialized = 'incremental',
         incremental_strategy = 'append',
-        pre_hook = [
-            "
-            {% if is_incremental() %}
-                DELETE FROM {{ this }}
-                WHERE report_date >= " ~ start_date ~ "
-                  AND report_date <= " ~ end_date ~ ";
-            {% endif %}
-            "
-        ],
         schema = 'bift',
         alias = 'gold_grading_performance_summary',
+        on_schema_change = 'append_new_columns',
+        pre_hook = [
+            "SET LOCAL work_mem = '256MB'",
+            "{{ bift_delete_periods_generic('year', 'period', 2) }}"
+        ],
         indexes = [
             {'columns': ['year', 'period', 'week']},
-            {'columns': ['report_date', 'visit_date', 'inv_date']},
-            {'columns': ['source_schema', 'gdiv_id']},
+            {'columns': ['report_date']},
             {'columns': ['distributor_id', 'sls_id', 'outlet_id']},
             {'columns': ['pcode']},
             {'columns': ['grade']}
@@ -42,447 +26,282 @@
     )
 }}
 
-WITH 
-----------------------------------------------------------------------
--- 0. FILTER RANGE DINAMIS
-----------------------------------------------------------------------
-cte_date_range AS (
-    SELECT 
-        {{ start_date }} AS start_date,
-        {{ end_date }}   AS end_date
+WITH
+-- KALENDER: satu sumber untuk year/period/week
+cal AS (
+    SELECT cdate::date AS cdate, year::numeric AS yr, period::numeric AS per, week::numeric AS wk
+    FROM spx.m_cycle3
+    WHERE year::int >= {{ min_year }}
+    {% if use_pf %} AND {{ bift_range_predicate(ns.period_pairs, 'year::int', 'period::int') }} {% endif %}
+),
+pstart AS (
+    SELECT yr, per, MIN(cdate) AS period_start, MIN(wk) AS first_wk FROM cal GROUP BY 1, 2
+),
+rng AS (SELECT MIN(cdate) AS d1, MAX(cdate) AS d2 FROM cal),
+
+-- OUTLET + HIERARKI + ATRIBUT: 1 baris per periode x salesman x outlet
+cb AS (
+    SELECT DISTINCT ON (tahun, periode, distributor_id, sls_id, cust_id)
+        tahun::numeric AS yr, periode::numeric AS per,
+        distributor_id, sls_id, cust_id AS outlet_id,
+        source_schema, gdiv_id, gdiv_nm,
+        sd_id, sd_nm, nsm_id, nsm_nm, grsm_id, grsm_nm, rsm_id, rsm_nm, ss_id, ss_nm,
+        distributor_nm, sls_nm, cust_nm, kabupaten_name AS city,
+        salesforce_id, salesforce_nm,
+        gsalesforce1_id AS gsalesforce_id, gsalesforce1_nm AS gsalesforce_nm,
+        group_channel_id, group_channel_nm
+    FROM {{ ref('bronze_cb') }}
+    WHERE flag_terminate = 'N' AND tahun >= {{ min_year }}
+    {% if use_pf %} AND {{ bift_range_predicate(ns.period_pairs, 'tahun', 'periode') }} {% endif %}
+    ORDER BY tahun, periode, distributor_id, sls_id, cust_id,
+             upd_date DESC NULLS LAST, gdiv_id
+),
+-- atribut salesman per periode (untuk baris TARGET)
+sls_cb AS (
+    SELECT DISTINCT ON (yr, per, distributor_id, sls_id)
+        yr, per, distributor_id, sls_id, source_schema, gdiv_id, gdiv_nm,
+        sd_id, sd_nm, nsm_id, nsm_nm, grsm_id, grsm_nm, rsm_id, rsm_nm, ss_id, ss_nm,
+        distributor_nm, sls_nm, salesforce_id, salesforce_nm, gsalesforce_id, gsalesforce_nm
+    FROM cb
+    ORDER BY yr, per, distributor_id, sls_id, gdiv_id
 ),
 
-----------------------------------------------------------------------
--- 1. MASTER KAMUS PRODUK & SUBBRAND
-----------------------------------------------------------------------
-cte_product_gdiv AS (
-    SELECT DISTINCT
-        p.pcode::varchar                  AS pcode,
-        p.pcodename::varchar              AS pcode_nm,
-        mms.subbrand_id::varchar          AS subbrand_id,
-        mms.subbrand_nm::varchar          AS subbrand_nm,
-        mms.cat_id::varchar               AS cat_id,
-        mms.cat_nm::varchar               AS cat_nm,
-        mms.gdiv_id::varchar              AS product_gdiv_id,
-        mms.gdiv_nm::varchar              AS product_gdiv_nm,
-        mms.div_id::varchar               AS div_id,
-        mms.div_nm::varchar               AS div_nm
-    FROM raw_ho.fmaster p
-    LEFT JOIN bift.dim_mapping_subbrand mms 
-        ON (COALESCE(p.prlin::varchar, '') || COALESCE(p.brand::varchar, '') || COALESCE(p.sbra1::varchar, '')) = mms.subbrand_id::varchar
+pg AS (
+    SELECT DISTINCT ON (pcode) pcode::varchar AS pcode, pcode_nm, subbrand_id, subbrand_nm,
+           cat_id, cat_nm, div_id, div_nm
+    FROM {{ ref('dim_product') }} ORDER BY pcode
 ),
 
-----------------------------------------------------------------------
--- 2. MASTER SALESMAN HIERARKI
-----------------------------------------------------------------------
-cte_master_salesman AS (
-    SELECT DISTINCT ON (distributor_id::varchar, sls_id::varchar)
-        source_schema::varchar            AS source_schema,
-        gdiv_id::varchar                  AS gdiv_id,
-        gdiv_nm::varchar                  AS gdiv_nm,
-        distributor_id::varchar           AS distributor_id,
-        distributor_nm::varchar           AS distributor_nm,
-        sls_id::varchar                   AS sls_id,
-        sls_nm::varchar                   AS sls_nm,
-        sd_id::varchar                    AS sd_id,
-        sd_nm::varchar                    AS sd_nm,
-        nsm_id::varchar                   AS nsm_id,
-        nsm_nm::varchar                   AS nsm_nm,
-        grsm_id::varchar                  AS grsm_id,
-        grsm_nm::varchar                  AS grsm_nm,
-        rsm_id::varchar                   AS rsm_id,
-        rsm_nm::varchar                   AS rsm_nm,
-        ss_id::varchar                    AS ss_id,
-        ss_nm::varchar                    AS ss_nm
-    FROM bift.bronze_salesman_hierarchy
-    ORDER BY distributor_id::varchar, sls_id::varchar
+-- IR: detail dijumlah dulu per key, baru override manual (anti overcount)
+ir_raw AS (
+    SELECT distributor_id::varchar AS distributor_id, sls_id::varchar AS sls_id,
+           outlet_id::varchar AS outlet_id, kode_ap::varchar AS kode_ap,
+           COALESCE(pcode::varchar, '') AS pcode, visit_date::date AS visit_date,
+           SUM(COALESCE(count_facing::integer, 0)) AS count_facing
+    FROM bift.bronze_rcall_avis_d
+    WHERE visit_date::date BETWEEN (SELECT d1 FROM rng) AND (SELECT d2 FROM rng)
+    GROUP BY 1, 2, 3, 4, 5, 6
+),
+ir_manual AS (
+    SELECT distributor_id::varchar AS distributor_id, sls_id::varchar AS sls_id,
+           outlet_id::varchar AS outlet_id, kode_ap::varchar AS kode_ap,
+           COALESCE(pcode::varchar, '') AS pcode, visit_date::date AS visit_date,
+           MAX(count_facing::integer) AS count_facing
+    FROM bift.bronze_rcall_avis_manual
+    WHERE visit_date::date BETWEEN (SELECT d1 FROM rng) AND (SELECT d2 FROM rng)
+    GROUP BY 1, 2, 3, 4, 5, 6
+),
+ir_day AS (
+    SELECT a.distributor_id, a.sls_id, a.outlet_id, a.pcode, a.visit_date,
+           MAX(a.kode_ap) AS kode_ap,
+           SUM(COALESCE(m.count_facing, a.count_facing)) AS total_facing
+    FROM ir_raw a
+    LEFT JOIN ir_manual m
+        ON a.distributor_id = m.distributor_id AND a.sls_id = m.sls_id
+       AND a.outlet_id = m.outlet_id AND a.kode_ap = m.kode_ap
+       AND a.pcode = m.pcode AND a.visit_date = m.visit_date
+    GROUP BY 1, 2, 3, 4, 5
+),
+ir_outlet_day AS (
+    SELECT DISTINCT distributor_id, outlet_id, visit_date FROM ir_day
 ),
 
-----------------------------------------------------------------------
--- 3. MASTER OUTLET
-----------------------------------------------------------------------
-cte_master_outlet AS (
-    SELECT DISTINCT ON (distributor_id::varchar, cust_id::varchar)
-        source_schema::varchar            AS source_schema,
-        distributor_id::varchar           AS distributor_id,
-        cust_id::varchar                  AS outlet_id,
-        cust_nm::varchar                  AS cust_nm,
-        kabupaten_name::varchar           AS city,
-        channel_id::varchar               AS channel_id,
-        channel_nm::varchar               AS channel_nm,
-        group_channel_id::varchar         AS group_channel_id,
-        group_channel_nm::varchar         AS group_channel_nm,
-        salesforce_id::varchar            AS salesforce_id,
-        salesforce_nm::varchar            AS salesforce_nm,
-        gsalesforce1_id::varchar          AS gsalesforce_id,
-        gsalesforce1_nm::varchar          AS gsalesforce_nm
-    FROM {{ ref('silver_oa_performance') }}
-    WHERE is_transaction = 0
-    ORDER BY distributor_id::varchar, cust_id::varchar
+-- SALES: group sekali dari sumber, tanpa join produk/hierarki
+sales_pcode AS (
+    SELECT subdist_id::varchar AS distributor_id, slsno::varchar AS sls_id,
+           custno::varchar AS outlet_id, pcode::varchar AS pcode,
+           COALESCE(inv_date, ord_date)::date AS sales_date,
+           SUM(inv_qty) AS inv_qty, SUM(inv_val) AS inv_val
+    FROM {{ ref('vfsales_det') }}
+    WHERE sts = '905' AND inv_val > 0
+      AND COALESCE(inv_date, ord_date)::date BETWEEN (SELECT d1 FROM rng) AND (SELECT d2 FROM rng)
+    GROUP BY 1, 2, 3, 4, 5
+),
+-- pcode yang ada di IR (outlet-hari sama) dipertahankan; sisanya dijumlah jadi 1 baris pcode_key = ''
+sales_cls AS (
+    SELECT s.distributor_id, s.sls_id, s.outlet_id, s.sales_date,
+           CASE WHEN i.pcode IS NOT NULL THEN s.pcode ELSE '' END AS pcode_key,
+           SUM(s.inv_qty) AS inv_qty, SUM(s.inv_val) AS inv_val
+    FROM sales_pcode s
+    LEFT JOIN ir_day i
+        ON i.distributor_id = s.distributor_id AND i.sls_id = s.sls_id
+       AND i.outlet_id = s.outlet_id AND i.pcode = s.pcode AND i.visit_date = s.sales_date
+    GROUP BY 1, 2, 3, 4, 5
+),
+sales_outlet_day AS (
+    SELECT distributor_id, outlet_id, sales_date
+    FROM sales_cls GROUP BY 1, 2, 3 HAVING SUM(inv_qty) > 0
 ),
 
-----------------------------------------------------------------------
--- 4. BACKBONE KEGIATAN HARIAN
-----------------------------------------------------------------------
-cte_backbone AS (
-    -- Sumber 1: Transaksi SFA Harian
-    SELECT 
-        source_schema::varchar                  AS source_schema,
-        gdiv_id::varchar                        AS gdiv_id,
-        distributor_id::varchar                 AS distributor_id,
-        sls_id::varchar                         AS sls_id,
-        cust_id::varchar                        AS outlet_id,
-        pcode::varchar                          AS pcode,
-        COALESCE(inv_date::date, date::date)    AS activity_date,
-        tahun::numeric                          AS tahun,
-        periode::numeric                        AS periode,
-        week::numeric                           AS week
-    FROM {{ ref('silver_oa_performance') }}
-    WHERE is_transaction = 1
-      AND COALESCE(inv_date::date, date::date) >= (SELECT start_date FROM cte_date_range)
-      AND COALESCE(inv_date::date, date::date) <= (SELECT end_date FROM cte_date_range)
-
-    UNION ALL
-
-    -- Sumber 2: Kunjungan Foto IR Display
-    SELECT 
-        COALESCE(a.source_schema::varchar, 'spx') AS source_schema,
-        'UNKNOWN_GDIV'::varchar                   AS gdiv_id,
-        a.distributor_id::varchar                 AS distributor_id,
-        a.sls_id::varchar                         AS sls_id,
-        a.outlet_id::varchar                      AS outlet_id,
-        a.pcode::varchar                          AS pcode,
-        a.visit_date::date                        AS activity_date,
-        EXTRACT(YEAR FROM a.visit_date)::numeric  AS tahun,
-        EXTRACT(MONTH FROM a.visit_date)::numeric AS periode,
-        EXTRACT(WEEK FROM a.visit_date)::numeric  AS week
-    FROM bift.bronze_rcall_avis_d a
-    WHERE a.visit_date::date >= (SELECT start_date FROM cte_date_range)
-      AND a.visit_date::date <= (SELECT end_date FROM cte_date_range)
-
-    UNION ALL
-
-    -- Sumber 3: Kunjungan Audit Grading Toko
-    SELECT 
-        COALESCE(g.source_schema::varchar, 'spx') AS source_schema,
-        'UNKNOWN_GDIV'::varchar                   AS gdiv_id,
-        g.distributor_id::varchar                 AS distributor_id,
-        g.sls_id::varchar                         AS sls_id,
-        g.outlet_id::varchar                      AS outlet_id,
-        NULL::varchar                             AS pcode,
-        g.visit_date::date                        AS activity_date,
-        EXTRACT(YEAR FROM g.visit_date)::numeric  AS tahun,
-        EXTRACT(MONTH FROM g.visit_date)::numeric AS periode,
-        EXTRACT(WEEK FROM g.visit_date)::numeric  AS week
-    FROM bift.bronze_grading_ir g
-    WHERE g.visit_date::date >= (SELECT start_date FROM cte_date_range)
-      AND g.visit_date::date <= (SELECT end_date FROM cte_date_range)
-
-    {% if not is_incremental() and var('start_date', none) is none %}
-    UNION ALL
-
-    -- Sumber 4: Toko CB Pasif (Dimuat saat initial full build)
-    SELECT 
-        source_schema::varchar                  AS source_schema,
-        gdiv_id::varchar                        AS gdiv_id,
-        distributor_id::varchar                 AS distributor_id,
-        sls_id::varchar                         AS sls_id,
-        cust_id::varchar                        AS outlet_id,
-        NULL::varchar                           AS pcode,
-        NULL::date                              AS activity_date,
-        tahun::numeric                          AS tahun,
-        periode::numeric                        AS periode,
-        week::numeric                           AS week
-    FROM {{ ref('silver_oa_performance') }}
-    WHERE is_transaction = 0
-      AND tahun >= 2026 AND periode >= 5
-    {% endif %}
+-- GRADING: best grade per outlet-hari (banding menimpa)
+gr_visit AS (
+    SELECT DISTINCT distributor_id::varchar AS distributor_id, sls_id::varchar AS sls_id,
+           outlet_id::varchar AS outlet_id, visit_date::date AS visit_date
+    FROM bift.bronze_grading_ir
+    WHERE visit_date::date BETWEEN (SELECT d1 FROM rng) AND (SELECT d2 FROM rng)
 ),
-
-----------------------------------------------------------------------
--- 5. DEDUP BACKBONE
-----------------------------------------------------------------------
-cte_unique_activity AS (
-    SELECT 
-        MAX(source_schema) AS source_schema,
-        MAX(gdiv_id)       AS gdiv_id,
-        distributor_id,
-        sls_id,
-        outlet_id,
-        pcode,
-        activity_date,
-        MAX(tahun)         AS tahun,
-        MAX(periode)       AS periode,
-        MAX(week)          AS week
-    FROM cte_backbone
-    GROUP BY distributor_id, sls_id, outlet_id, pcode, activity_date
-),
-
-----------------------------------------------------------------------
--- 6. AGREGASI GRADING HARIAN (BEST GRADE + BANDING)
-----------------------------------------------------------------------
-cte_grading_daily AS (
-    SELECT 
-        g.distributor_id::varchar AS distributor_id,
-        g.outlet_id::varchar      AS outlet_id,
-        g.visit_date::date        AS visit_date,
-        CASE 
-            WHEN bool_or(COALESCE(b.grade::varchar, g.grade::varchar) = 'A') THEN 'A'
-            WHEN bool_or(COALESCE(b.grade::varchar, g.grade::varchar) = 'B') THEN 'B'
-            WHEN bool_or(COALESCE(b.grade::varchar, g.grade::varchar) = 'C') THEN 'C'
-            WHEN bool_or(COALESCE(b.grade::varchar, g.grade::varchar) = 'D') THEN 'D'
-            ELSE MIN(COALESCE(b.grade::varchar, g.grade::varchar))
-        END AS final_grade,
-        MAX(COALESCE(b.kode_ap::varchar, g.kode_ap::varchar)) AS kode_ap
+gr_daily AS (
+    SELECT g.distributor_id::varchar AS distributor_id, g.outlet_id::varchar AS outlet_id,
+           g.visit_date::date AS visit_date,
+           CASE
+               WHEN bool_or(COALESCE(b.grade::varchar, g.grade::varchar) = 'A') THEN 'A'
+               WHEN bool_or(COALESCE(b.grade::varchar, g.grade::varchar) = 'B') THEN 'B'
+               WHEN bool_or(COALESCE(b.grade::varchar, g.grade::varchar) = 'C') THEN 'C'
+               WHEN bool_or(COALESCE(b.grade::varchar, g.grade::varchar) = 'D') THEN 'D'
+               ELSE MIN(COALESCE(b.grade::varchar, g.grade::varchar))
+           END AS final_grade,
+           MAX(COALESCE(b.kode_ap::varchar, g.kode_ap::varchar)) AS kode_ap
     FROM bift.bronze_grading_ir g
     LEFT JOIN bift.bronze_grading_banding b
         ON g.distributor_id::varchar = b.distributor_id::varchar
-       AND g.outlet_id::varchar      = b.outlet_id::varchar
-       AND g.sls_id::varchar         = b.sls_id::varchar
-       AND g.kode_ap::varchar        = b.kode_ap::varchar
-       AND g.visit_date::date        = b.visit_date::date
-    WHERE g.visit_date::date >= (SELECT start_date FROM cte_date_range)
-      AND g.visit_date::date <= (SELECT end_date FROM cte_date_range)
-    GROUP BY g.distributor_id::varchar, g.outlet_id::varchar, g.visit_date::date
-),
-
-----------------------------------------------------------------------
--- 7. AGREGASI IR DISPLAY (PER PRODUK & PER OUTLET)
-----------------------------------------------------------------------
-cte_ir_daily AS (
-    SELECT 
-        a.distributor_id::varchar AS distributor_id,
-        a.sls_id::varchar         AS sls_id,
-        a.outlet_id::varchar      AS outlet_id,
-        a.pcode::varchar          AS pcode,
-        a.visit_date::date        AS visit_date,
-        MAX(a.kode_ap::varchar)   AS kode_ap,
-        SUM(COALESCE(m.count_facing::integer, a.count_facing::integer, 0)) AS total_facing,
-        1 AS is_ir_detected
-    FROM bift.bronze_rcall_avis_d a
-    LEFT JOIN (
-        SELECT 
-            distributor_id::varchar, 
-            outlet_id::varchar, 
-            sls_id::varchar, 
-            kode_ap::varchar, 
-            pcode::varchar, 
-            visit_date::date,
-            MAX(count_facing::integer) AS count_facing
-        FROM bift.bronze_rcall_avis_manual
-        WHERE visit_date::date >= (SELECT start_date FROM cte_date_range)
-          AND visit_date::date <= (SELECT end_date FROM cte_date_range)
-        GROUP BY 1, 2, 3, 4, 5, 6
-    ) m 
-        ON a.distributor_id::varchar = m.distributor_id
-       AND a.outlet_id::varchar      = m.outlet_id
-       AND a.sls_id::varchar         = m.sls_id
-       AND a.kode_ap::varchar        = m.kode_ap
-       AND a.pcode::varchar          = m.pcode
-       AND a.visit_date::date        = m.visit_date
-    WHERE a.visit_date::date >= (SELECT start_date FROM cte_date_range)
-      AND a.visit_date::date <= (SELECT end_date FROM cte_date_range)
-    GROUP BY 1, 2, 3, 4, 5
-),
-cte_ir_outlet_flag AS (
-    SELECT DISTINCT 
-        distributor_id::varchar, 
-        outlet_id::varchar, 
-        visit_date::date
-    FROM bift.bronze_rcall_avis_d
-    WHERE visit_date::date >= (SELECT start_date FROM cte_date_range)
-      AND visit_date::date <= (SELECT end_date FROM cte_date_range)
-),
-
-----------------------------------------------------------------------
--- 8. AGREGASI TRANSAKSI SALES SFA
-----------------------------------------------------------------------
-cte_sales_daily AS (
-    SELECT 
-        distributor_id::varchar                 AS distributor_id,
-        sls_id::varchar                         AS sls_id,
-        cust_id::varchar                        AS outlet_id,
-        pcode::varchar                          AS pcode,
-        COALESCE(inv_date::date, date::date)    AS sales_date,
-        MAX(source_schema::varchar)             AS source_schema,
-        MAX(gdiv_id::varchar)                   AS gdiv_id,
-        MAX(pcode_nm::varchar)                  AS pcode_nm,
-        MAX(subbrand_id::varchar)               AS subbrand_id,
-        MAX(subbrand_nm::varchar)               AS subbrand_nm,
-        MAX(cat_id::varchar)                    AS cat_id,
-        MAX(cat_nm::varchar)                    AS cat_nm,
-        MAX(div_id::varchar)                    AS div_id,
-        MAX(div_nm::varchar)                    AS div_nm,
-        SUM(inv_qty)                            AS total_inv_qty,
-        SUM(inv_val)                            AS total_inv_val
-    FROM {{ ref('silver_oa_performance') }}
-    WHERE is_transaction = 1
-      AND COALESCE(inv_date::date, date::date) >= (SELECT start_date FROM cte_date_range)
-      AND COALESCE(inv_date::date, date::date) <= (SELECT end_date FROM cte_date_range)
-    GROUP BY 1, 2, 3, 4, 5
-),
-cte_sales_outlet_flag AS (
-    SELECT 
-        distributor_id::varchar                 AS distributor_id, 
-        cust_id::varchar                        AS outlet_id, 
-        COALESCE(inv_date::date, date::date)    AS sales_date
-    FROM {{ ref('silver_oa_performance') }}
-    WHERE is_transaction = 1 AND inv_qty > 0
-      AND COALESCE(inv_date::date, date::date) >= (SELECT start_date FROM cte_date_range)
-      AND COALESCE(inv_date::date, date::date) <= (SELECT end_date FROM cte_date_range)
+       AND g.outlet_id::varchar = b.outlet_id::varchar
+       AND g.sls_id::varchar = b.sls_id::varchar
+       AND g.kode_ap::varchar = b.kode_ap::varchar
+       AND g.visit_date::date = b.visit_date::date
+    WHERE g.visit_date::date BETWEEN (SELECT d1 FROM rng) AND (SELECT d2 FROM rng)
     GROUP BY 1, 2, 3
 ),
 
-----------------------------------------------------------------------
--- 9. TARGET NMRC HARIAN
-----------------------------------------------------------------------
-cte_nmrc_daily AS (
-    SELECT 
-        distributor_id::varchar      AS distributor_id,
-        sls_id::varchar              AS sls_id,
-        tgl::date                    AS report_date,
-        MAX(tgt_call::numeric)       AS tgt_call,
-        MAX(tcall_glb::numeric)      AS tcall_glb,
-        MAX(rcall_kpl::numeric)      AS rcall_kpl,
-        MAX(ec_kpl::numeric)         AS ec_kpl
+-- NMRC: level salesman-hari
+nmrc AS (
+    SELECT distributor_id::varchar AS distributor_id, sls_id::varchar AS sls_id,
+           tgl::date AS d,
+           MAX(tgt_call::numeric) AS tgt_call, MAX(tcall_glb::numeric) AS tcall_glb,
+           MAX(rcall_kpl::numeric) AS rcall_kpl, MAX(ec_kpl::numeric) AS ec_kpl
     FROM bift.bronze_nmrc_subdetail
-    WHERE tgl::date >= (SELECT start_date FROM cte_date_range)
-      AND tgl::date <= (SELECT end_date FROM cte_date_range)
+    WHERE tgl::date BETWEEN (SELECT d1 FROM rng) AND (SELECT d2 FROM rng)
     GROUP BY 1, 2, 3
+),
+
+-- BACKBONE aktivitas outlet harian (sales + IR + grading)
+bb AS (
+    SELECT distributor_id, sls_id, outlet_id, pcode_key, sales_date AS d FROM sales_cls
+    UNION
+    SELECT distributor_id, sls_id, outlet_id, pcode, visit_date FROM ir_day
+    UNION
+    SELECT distributor_id, sls_id, outlet_id, '', visit_date FROM gr_visit
+),
+
+-- ========== TIPE BARIS 1: AKTIVITAS ==========
+act AS (
+    SELECT
+        cb.source_schema,
+        COALESCE(cb.gdiv_id, 'UNKNOWN_GDIV') AS gdiv_id,
+        cb.gdiv_nm,
+        c.yr AS year, c.per AS period, c.wk AS week,
+        b.d AS report_date,
+        COALESCE(ir.visit_date, gst.visit_date) AS visit_date,
+        sal.sales_date AS inv_date,
+        cb.sd_id, cb.sd_nm, cb.nsm_id, cb.nsm_nm, cb.grsm_id, cb.grsm_nm,
+        cb.rsm_id, cb.rsm_nm, cb.ss_id, cb.ss_nm,
+        b.distributor_id, cb.distributor_nm,
+        b.outlet_id, cb.cust_nm, cb.city,
+        b.sls_id, COALESCE(cb.sls_nm, 'UNKNOWN / UNMAPPED') AS sls_nm,
+        NULLIF(b.pcode_key, '') AS pcode,
+        pg.pcode_nm, pg.subbrand_id, pg.subbrand_nm, pg.cat_id, pg.cat_nm,
+        cb.salesforce_id, cb.salesforce_nm, cb.gsalesforce_id, cb.gsalesforce_nm,
+        cb.group_channel_id, cb.group_channel_nm,
+        pg.div_id, pg.div_nm,
+        COALESCE(gst.final_grade, 'UNVISITED / UNGRADED') AS grade,
+        COALESCE(ir.kode_ap, gst.kode_ap, 'N/A') AS kode_ap,
+        COALESCE(ir.total_facing, 0) AS facing_qty,
+        0 AS is_cb_master,
+        0::numeric AS tgt_call_nmrc, 0::numeric AS tcall_glb_nmrc,
+        0::numeric AS rcall_kpl_nmrc, 0::numeric AS ec_kpl_nmrc,
+        CASE WHEN ROW_NUMBER() OVER (PARTITION BY b.distributor_id, b.outlet_id, b.d
+                                     ORDER BY b.sls_id, b.pcode_key) = 1
+             THEN 1 ELSE 0 END AS is_first_outlet_day,
+        CASE WHEN ir.pcode IS NOT NULL THEN 1 ELSE 0 END AS is_ir_detected,
+        COALESCE(sal.inv_qty, 0) AS inv_qty,
+        COALESCE(sal.inv_val, 0) AS inv_val,
+        CASE WHEN COALESCE(sal.inv_qty, 0) > 0 THEN 1 ELSE 0 END AS is_ec_transaction,
+        CASE WHEN ir.pcode IS NOT NULL THEN 1 ELSE 0 END AS is_ec_display,
+        -- AND: ada sales dan IR di outlet-hari yang sama (ganti ke OR jika definisinya begitu)
+        CASE WHEN sod.outlet_id IS NOT NULL AND iod.outlet_id IS NOT NULL THEN 1 ELSE 0 END AS is_ec_avis,
+        CASE
+            WHEN ir.pcode IS NOT NULL AND COALESCE(sal.inv_qty, 0) > 0
+                THEN '1. IR Terdeteksi & Ada Transaksi'
+            WHEN ir.pcode IS NOT NULL
+                THEN '2. IR Terdeteksi & TANPA Transaksi (Anomali IR)'
+            WHEN COALESCE(sal.inv_qty, 0) > 0
+                THEN '3. Tidak Ada di Tabel IR & Ada Transaksi (Uncovered Sales)'
+            ELSE '5. Grading Only (tanpa produk)'
+        END AS anomaly_status
+    FROM bb b
+    JOIN cal c ON b.d = c.cdate
+    LEFT JOIN cb ON cb.yr = c.yr AND cb.per = c.per
+                AND cb.distributor_id = b.distributor_id
+                AND cb.sls_id = b.sls_id AND cb.outlet_id = b.outlet_id
+    LEFT JOIN pg ON pg.pcode = NULLIF(b.pcode_key, '')
+    LEFT JOIN sales_cls sal
+        ON sal.distributor_id = b.distributor_id AND sal.sls_id = b.sls_id
+       AND sal.outlet_id = b.outlet_id AND sal.pcode_key = b.pcode_key AND sal.sales_date = b.d
+    LEFT JOIN ir_day ir
+        ON ir.distributor_id = b.distributor_id AND ir.sls_id = b.sls_id
+       AND ir.outlet_id = b.outlet_id AND ir.pcode = b.pcode_key AND ir.visit_date = b.d
+    LEFT JOIN gr_daily gst
+        ON gst.distributor_id = b.distributor_id AND gst.outlet_id = b.outlet_id AND gst.visit_date = b.d
+    LEFT JOIN sales_outlet_day sod
+        ON sod.distributor_id = b.distributor_id AND sod.outlet_id = b.outlet_id AND sod.sales_date = b.d
+    LEFT JOIN ir_outlet_day iod
+        ON iod.distributor_id = b.distributor_id AND iod.outlet_id = b.outlet_id AND iod.visit_date = b.d
+),
+
+-- ========== TIPE BARIS 2: CB (DENOMINATOR) ==========
+cb_rows AS (
+    SELECT
+        cb.source_schema, COALESCE(cb.gdiv_id, 'UNKNOWN_GDIV'), cb.gdiv_nm,
+        p.yr, p.per, p.first_wk,
+        p.period_start, NULL::date, NULL::date,
+        cb.sd_id, cb.sd_nm, cb.nsm_id, cb.nsm_nm, cb.grsm_id, cb.grsm_nm,
+        cb.rsm_id, cb.rsm_nm, cb.ss_id, cb.ss_nm,
+        cb.distributor_id, cb.distributor_nm,
+        cb.outlet_id, cb.cust_nm, cb.city,
+        cb.sls_id, COALESCE(cb.sls_nm, 'UNKNOWN / UNMAPPED'),
+        NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar,
+        cb.salesforce_id, cb.salesforce_nm, cb.gsalesforce_id, cb.gsalesforce_nm,
+        cb.group_channel_id, cb.group_channel_nm,
+        NULL::varchar, NULL::varchar,
+        'UNVISITED / UNGRADED', 'N/A', 0,
+        1,
+        0, 0, 0, 0,
+        0,
+        0, 0, 0, 0, 0, 0,
+        'CB'
+    FROM cb
+    JOIN pstart p ON p.yr = cb.yr AND p.per = cb.per
+),
+
+-- ========== TIPE BARIS 3: TARGET CALL (1 baris per salesman-hari) ==========
+target_rows AS (
+    SELECT
+        s.source_schema, COALESCE(s.gdiv_id, 'UNKNOWN_GDIV'), s.gdiv_nm,
+        c.yr, c.per, c.wk,
+        n.d, NULL::date, NULL::date,
+        s.sd_id, s.sd_nm, s.nsm_id, s.nsm_nm, s.grsm_id, s.grsm_nm,
+        s.rsm_id, s.rsm_nm, s.ss_id, s.ss_nm,
+        n.distributor_id, s.distributor_nm,
+        NULL::varchar, NULL::varchar, NULL::varchar,
+        n.sls_id, COALESCE(s.sls_nm, 'UNKNOWN / UNMAPPED'),
+        NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar,
+        s.salesforce_id, s.salesforce_nm, s.gsalesforce_id, s.gsalesforce_nm,
+        NULL::varchar, NULL::varchar,
+        NULL::varchar, NULL::varchar,
+        'UNVISITED / UNGRADED', 'N/A', 0,
+        0,
+        n.tgt_call, n.tcall_glb, n.rcall_kpl, n.ec_kpl,
+        0,
+        0, 0, 0, 0, 0, 0,
+        'TARGET'
+    FROM nmrc n
+    JOIN cal c ON n.d = c.cdate
+    LEFT JOIN sls_cb s
+        ON s.yr = c.yr AND s.per = c.per
+       AND s.distributor_id = n.distributor_id AND s.sls_id = n.sls_id
 )
 
-----------------------------------------------------------------------
--- MAIN SELECT (APPEND KE TABEL SETELAH PRE-HOOK DELETE)
-----------------------------------------------------------------------
-SELECT 
-    COALESCE(sal.source_schema, ms.source_schema, mo.source_schema, b.source_schema) AS source_schema,
-    COALESCE(sal.gdiv_id, ms.gdiv_id, 'UNKNOWN_GDIV') AS gdiv_id,
-    b.tahun AS year,
-    b.periode AS period,
-    b.week,
-    
-    -- DATES
-    b.activity_date AS report_date,
-    gst.visit_date,
-    sal.sales_date AS inv_date,
-    
-    -- SALES HIERARCHY
-    ms.sd_id,
-    ms.sd_nm,
-    ms.nsm_id,
-    ms.nsm_nm,
-    ms.grsm_id,
-    ms.grsm_nm,
-    ms.rsm_id,
-    ms.rsm_nm,
-    ms.ss_id,
-    ms.ss_nm,
-    
-    -- DISTRIBUTOR & OUTLET
-    b.distributor_id,
-    ms.distributor_nm,
-    b.outlet_id,
-    mo.cust_nm,
-    mo.city,
-    
-    -- SALESMAN
-    b.sls_id,
-    ms.sls_nm,
-    
-    -- PRODUCT HIERARCHY
-    b.pcode,
-    COALESCE(sal.pcode_nm, pg.pcode_nm) AS pcode_nm,
-    COALESCE(sal.subbrand_id, pg.subbrand_id) AS subbrand_id,
-    COALESCE(sal.subbrand_nm, pg.subbrand_nm) AS subbrand_nm,
-    COALESCE(sal.cat_id, pg.cat_id) AS cat_id,
-    COALESCE(sal.cat_nm, pg.cat_nm) AS cat_nm,
-    
-    -- CHANNEL & SALESFORCE
-    mo.salesforce_id,
-    mo.salesforce_nm,
-    mo.gsalesforce_id,
-    mo.gsalesforce_nm,
-    mo.group_channel_id,
-    mo.group_channel_nm,
-    COALESCE(sal.div_id, pg.div_id) AS div_id,
-    COALESCE(sal.div_nm, pg.div_nm) AS div_nm,
-    
-    -- GRADING & DISPLAY
-    COALESCE(gst.final_grade, 'UNVISITED / UNGRADED') AS grade,
-    COALESCE(ir.kode_ap, gst.kode_ap, 'N/A') AS kode_ap,
-    COALESCE(ir.total_facing, 0) AS facing_qty,
-    
-    -- DENOMINATOR & TARGETS
-    1 AS is_cb_master,
-    COALESCE(nm.tgt_call, 0) AS tgt_call_nmrc,
-    COALESCE(nm.tcall_glb, 0) AS tcall_glb_nmrc,
-    COALESCE(nm.rcall_kpl, 0) AS rcall_kpl_nmrc,
-    COALESCE(nm.ec_kpl, 0) AS ec_kpl_nmrc,
-    
-    -- SALES METRICS & IR DETECTION
-    COALESCE(ir.is_ir_detected, 0) AS is_ir_detected,
-    COALESCE(sal.total_inv_qty, 0) AS inv_qty,
-    COALESCE(sal.total_inv_val, 0) AS inv_val,
-    
-    -- EFFECTIVE CALL (EC) FLAGS
-    CASE WHEN COALESCE(sal.total_inv_qty, 0) > 0 THEN 1 ELSE 0 END AS is_ec_transaction,
-    CASE WHEN COALESCE(ir.is_ir_detected, 0) = 1 THEN 1 ELSE 0 END AS is_ec_display,
-    CASE WHEN (sof.outlet_id IS NOT NULL AND iof.outlet_id IS NOT NULL) THEN 1 ELSE 0 END AS is_ec_avis,
-    
-    -- ANOMALY STATUS
-    CASE 
-        WHEN COALESCE(ir.is_ir_detected, 0) = 1 AND COALESCE(sal.total_inv_qty, 0) > 0 
-            THEN '1. IR Terdeteksi & Ada Transaksi'
-        WHEN COALESCE(ir.is_ir_detected, 0) = 1 AND COALESCE(sal.total_inv_qty, 0) = 0 
-            THEN '2. IR Terdeteksi & TANPA Transaksi (Anomali IR)'
-        WHEN COALESCE(ir.is_ir_detected, 0) = 0 AND COALESCE(sal.total_inv_qty, 0) > 0 
-            THEN '3. Tidak Ada di Tabel IR & Ada Transaksi (Uncovered Sales)'
-        ELSE '4. No IR & No Sales'
-    END AS anomaly_status
-
-FROM cte_unique_activity b
-
-LEFT JOIN cte_master_outlet mo
-    ON b.distributor_id = mo.distributor_id
-   AND b.outlet_id      = mo.outlet_id
-
-LEFT JOIN cte_master_salesman ms
-    ON b.distributor_id = ms.distributor_id
-   AND b.sls_id         = ms.sls_id
-
-LEFT JOIN cte_sales_daily sal
-    ON b.distributor_id  = sal.distributor_id
-   AND b.sls_id          = sal.sls_id
-   AND b.outlet_id       = sal.outlet_id
-   AND b.pcode           = sal.pcode
-   AND b.activity_date   = sal.sales_date
-
-LEFT JOIN cte_product_gdiv pg
-    ON b.pcode = pg.pcode
-
-LEFT JOIN cte_grading_daily gst
-    ON b.distributor_id  = gst.distributor_id
-   AND b.outlet_id       = gst.outlet_id
-   AND b.activity_date   = gst.visit_date
-
-LEFT JOIN cte_ir_daily ir
-    ON b.distributor_id  = ir.distributor_id
-   AND b.sls_id          = ir.sls_id
-   AND b.outlet_id       = ir.outlet_id
-   AND b.pcode           = ir.pcode
-   AND b.activity_date   = ir.visit_date
-
-LEFT JOIN cte_sales_outlet_flag sof
-    ON b.distributor_id  = sof.distributor_id
-   AND b.outlet_id       = sof.outlet_id
-   AND b.activity_date   = sof.sales_date
-
-LEFT JOIN cte_ir_outlet_flag iof
-    ON b.distributor_id  = iof.distributor_id
-   AND b.outlet_id       = iof.outlet_id
-   AND b.activity_date   = iof.visit_date
-
-LEFT JOIN cte_nmrc_daily nm
-    ON b.distributor_id  = nm.distributor_id
-   AND b.sls_id          = nm.sls_id
-   AND b.activity_date   = nm.report_date
+SELECT * FROM act
+UNION ALL
+SELECT * FROM cb_rows
+UNION ALL
+SELECT * FROM target_rows
