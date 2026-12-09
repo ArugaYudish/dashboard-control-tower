@@ -57,7 +57,7 @@ cb AS (
         sd_id, sd_nm, nsm_id, nsm_nm, grsm_id, grsm_nm, rsm_id, rsm_nm, ss_id, ss_nm,
         distributor_nm, sls_nm, cust_nm, kabupaten_name AS city,
         salesforce_id, salesforce_nm,
-        gsalesforce1_id AS gsalesforce_id, gsalesforce1_nm AS gsalesforce_nm,
+        gsalesforce2_id AS gsalesforce_id, gsalesforce2_nm AS gsalesforce_nm,
         group_channel_id, group_channel_nm
     FROM {{ ref('bronze_cb') }}
     WHERE tahun >= {{ min_year }}
@@ -128,7 +128,7 @@ gch AS (
 msf AS (
     SELECT DISTINCT ON (salesforce_id, source_schema)
         salesforce_id::varchar AS salesforce_id, source_schema,
-        salesforce_nm, gsalesforce1_id, gsalesforce1_nm
+        salesforce_nm, gsalesforce2_id, gsalesforce2_nm
     FROM {{ ref('dim_mapping_group_salesforce') }}
     ORDER BY salesforce_id, source_schema
 ),
@@ -271,8 +271,8 @@ act AS (
         pg.pcode_nm, pg.subbrand_id, pg.subbrand_nm, pg.cat_id, pg.cat_nm,
         COALESCE(cb.salesforce_id, fcs.salesforce_id, sm.salesforce_id) AS salesforce_id,
         COALESCE(cb.salesforce_nm, msf.salesforce_nm, sm.salesforce_nm) AS salesforce_nm,
-        COALESCE(cb.gsalesforce_id, msf.gsalesforce1_id, sm.gsalesforce_id) AS gsalesforce_id,
-        COALESCE(cb.gsalesforce_nm, msf.gsalesforce1_nm, sm.gsalesforce_nm) AS gsalesforce_nm,
+        COALESCE(NULLIF(cb.gsalesforce_id, ''), NULLIF(msf.gsalesforce2_id, ''), NULLIF(sm.gsalesforce_id, '')) AS gsalesforce_id,
+        COALESCE(NULLIF(cb.gsalesforce_nm, ''), NULLIF(msf.gsalesforce2_nm, ''), NULLIF(sm.gsalesforce_nm, '')) AS gsalesforce_nm,
         COALESCE(cb.group_channel_id, gch.group_channel_id) AS group_channel_id,
         COALESCE(cb.group_channel_nm, gch.group_channel_nm) AS group_channel_nm,
         pg.div_id, pg.div_nm,
@@ -376,7 +376,8 @@ target_rows AS (
         n.sls_id, COALESCE(s.sls_nm, sm.sls_nm, h.sls_nm, 'UNKNOWN / UNMAPPED'),
         NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar, NULL::varchar,
         COALESCE(s.salesforce_id, sm.salesforce_id), COALESCE(s.salesforce_nm, sm.salesforce_nm),
-        COALESCE(s.gsalesforce_id, sm.gsalesforce_id), COALESCE(s.gsalesforce_nm, sm.gsalesforce_nm),
+        COALESCE(NULLIF(s.gsalesforce_id, ''), NULLIF(sm.gsalesforce_id, '')),
+        COALESCE(NULLIF(s.gsalesforce_nm, ''), NULLIF(sm.gsalesforce_nm, '')),
         NULL::varchar, NULL::varchar,
         NULL::varchar, NULL::varchar,
         'UNVISITED / UNGRADED', 'N/A', 0,
