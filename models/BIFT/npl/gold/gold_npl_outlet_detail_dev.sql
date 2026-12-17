@@ -110,6 +110,7 @@ WITH non_purchasing AS (
         FROM bift.bronze_cb
         WHERE tahun = {{ var('tahun', 2026) }}
           AND periode = {{ var('periode', 1) }}
+          AND COALESCE(flag_motoris, 'N') = 'N'
     ) s
     LEFT JOIN raw_ficom_m2.m_channel_classifications cc
            ON s.channel_id    = cc.channel_id

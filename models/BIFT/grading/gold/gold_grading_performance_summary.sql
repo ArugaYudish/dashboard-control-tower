@@ -60,7 +60,7 @@ cb AS (
         gsalesforce2_id AS gsalesforce_id, gsalesforce2_nm AS gsalesforce_nm,
         group_channel_id, group_channel_nm
     FROM {{ ref('bronze_cb') }}
-    WHERE tahun >= {{ min_year }}
+    WHERE tahun >= {{ min_year }} AND COALESCE(flag_motoris, 'N') = 'N'
     {% if use_pf %} AND {{ bift_range_predicate(ns.period_pairs, 'tahun', 'periode') }} {% endif %}
     ORDER BY tahun, periode, distributor_id, sls_id, cust_id,
              (COALESCE(flag_terminate, 'N') = 'N') DESC,

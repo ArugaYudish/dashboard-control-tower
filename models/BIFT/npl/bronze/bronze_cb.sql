@@ -111,11 +111,13 @@
                 class_nm varchar NULL,
                 climit numeric NULL,
                 flag_terminate varchar NULL,
+                flag_motoris varchar NULL,
                 upd_date timestamptz NULL
             ) PARTITION BY RANGE (tahun, periode);
 
             ALTER TABLE IF EXISTS bift.bronze_cb
                 ADD COLUMN IF NOT EXISTS flag_terminate varchar NULL,
+                ADD COLUMN IF NOT EXISTS flag_motoris varchar NULL,
                 ADD COLUMN IF NOT EXISTS upd_date timestamptz NULL;
 
             DO $$
@@ -321,6 +323,10 @@ SELECT
         THEN 'N'
         ELSE 'Y'
     END AS flag_terminate,
+    CASE
+        WHEN sh.source_schema = 'm2' AND dfs.salesforce_id = '213' THEN 'Y'
+        ELSE 'N'
+    END AS flag_motoris,
     dfs.upd_date
 FROM {{ ref('dim_fcustsls') }} dfs
 INNER JOIN {{ ref('dim_salesman_hierarchy') }} sh 
@@ -339,7 +345,10 @@ LEFT JOIN raw_ho.fgrupout mgo
     ON cwl.ogrp_id = mgo.grupout
 WHERE dfs.channel_id != '999'
   AND dfs.flag_aktif = 'Y'
-  AND dfs.salesforce_id NOT IN ('999', '116', '213', '222')
+  AND (
+      dfs.salesforce_id NOT IN ('999', '116', '213', '222')
+      OR (sh.source_schema = 'm2' AND dfs.salesforce_id = '213')
+  )
 {% if is_incremental() and ns.filter_periods and (ns.period_pairs | length) > 0 %}
   AND dfs.tahun_periode IN ({{ tp_csv }})
   AND (dfs.tahun, dfs.periode) IN (

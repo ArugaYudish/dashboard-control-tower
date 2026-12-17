@@ -103,6 +103,7 @@ WITH non_purchasing AS (
         SELECT *
         FROM {{ ref('bronze_cb') }}
         WHERE COALESCE(flag_terminate, 'N') = 'N'
+          AND COALESCE(flag_motoris, 'N') = 'N'
         {% if ns.filter_periods and (ns.period_pairs | length) > 0 %}
           AND {{ bift_range_predicate(ns.period_pairs, 'tahun', 'periode') }}
         {% endif %}

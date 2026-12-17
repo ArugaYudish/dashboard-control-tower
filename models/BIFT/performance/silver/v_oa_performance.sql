@@ -80,6 +80,7 @@ SELECT
     ''::varchar                           AS sbu_nm,
     0                                     AS is_transaction
 FROM {{ ref('bronze_cb') }} cb
+WHERE COALESCE(cb.flag_motoris, 'N') = 'N'
 
 UNION ALL
 
