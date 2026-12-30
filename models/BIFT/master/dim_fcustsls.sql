@@ -131,47 +131,54 @@ latest_staging_per_period AS (
 )
 
 SELECT 
-    source_schema,
-    _airbyte_raw_id,
-    _airbyte_extracted_at,
-    _airbyte_meta,
-    _airbyte_generation_id,
-    distributor_id,
-    sls_id,
-    cust_id,
-    tahun,
-    periode,
-    ((tahun % 100) * 100 + periode)::numeric AS tahun_periode,
-    channel_id,
-    channel_nm,
-    group_channel_id,
-    group_channel_nm,
-    flag_aktif,
-    group_outlet,
-    salesforce_id,
-    team_id,
-    nobrs,
-    route,
-    slimit,
-    hsenin,
-    hselasa,
-    hrabu,
-    hkamis,
-    hjumat,
-    hsabtu,
-    hminggu,
-    visit1,
-    visit2,
-    visit3,
-    visit4,
+    l.source_schema,
+    l._airbyte_raw_id,
+    l._airbyte_extracted_at,
+    l._airbyte_meta,
+    l._airbyte_generation_id,
+    l.distributor_id,
+    l.sls_id,
+    l.cust_id,
+    l.tahun,
+    l.periode,
+    ((l.tahun % 100) * 100 + l.periode)::numeric AS tahun_periode,
+    l.channel_id,
+    l.channel_nm,
+    l.group_channel_id,
+    l.group_channel_nm,
+    l.flag_aktif,
+    l.group_outlet,
+    l.salesforce_id,
+    l.team_id,
+    l.nobrs,
+    l.route,
+    l.slimit,
+    l.hsenin,
+    l.hselasa,
+    l.hrabu,
+    l.hkamis,
+    l.hjumat,
+    l.hsabtu,
+    l.hminggu,
+    v.visit1,
+    v.visit2,
+    v.visit3,
+    v.visit4,
     CASE 
-        WHEN CONCAT(visit1, visit2, visit3, visit4) = 'YYYY' THEN 'Weekly'
-        WHEN CONCAT(visit1, visit2, visit3, visit4) = 'YTYT' THEN 'BiWeekly1'
-        WHEN CONCAT(visit1, visit2, visit3, visit4) = 'TYTY' THEN 'BiWeekly2'
-        WHEN CONCAT(visit1, visit2, visit3, visit4) = 'YTTT' THEN 'Monthly1'
-        WHEN CONCAT(visit1, visit2, visit3, visit4) = 'TYTT' THEN 'Monthly2'
-        WHEN CONCAT(visit1, visit2, visit3, visit4) = 'TTYT' THEN 'Monthly3'
-        WHEN CONCAT(visit1, visit2, visit3, visit4) = 'TTTY' THEN 'Monthly4'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'YYYY' THEN 'Weekly'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'YTYT' THEN 'BiWeekly1'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'TYTY' THEN 'BiWeekly2'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'YTTT' THEN 'Monthly1'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'TYTT' THEN 'Monthly2'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'TTYT' THEN 'Monthly3'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'TTTY' THEN 'Monthly4'
     END                                                     AS cycle_kunjungan,
-    upd_date
-FROM latest_staging_per_period
+    l.upd_date
+FROM latest_staging_per_period l
+CROSS JOIN LATERAL (
+    SELECT
+        CASE WHEN UPPER(TRIM(l.visit1)) = 'N' THEN 'T' ELSE l.visit1 END AS visit1,
+        CASE WHEN UPPER(TRIM(l.visit2)) = 'N' THEN 'T' ELSE l.visit2 END AS visit2,
+        CASE WHEN UPPER(TRIM(l.visit3)) = 'N' THEN 'T' ELSE l.visit3 END AS visit3,
+        CASE WHEN UPPER(TRIM(l.visit4)) = 'N' THEN 'T' ELSE l.visit4 END AS visit4
+) v

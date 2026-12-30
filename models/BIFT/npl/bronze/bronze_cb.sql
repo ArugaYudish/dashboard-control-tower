@@ -270,11 +270,19 @@ SELECT
     dfs.hjumat,
     dfs.hsabtu,
     dfs.hminggu,
-    dfs.visit1,
-    dfs.visit2,
-    dfs.visit3,
-    dfs.visit4,
-    dfs.cycle_kunjungan,
+    v.visit1,
+    v.visit2,
+    v.visit3,
+    v.visit4,
+    CASE
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'YYYY' THEN 'Weekly'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'YTYT' THEN 'BiWeekly1'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'TYTY' THEN 'BiWeekly2'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'YTTT' THEN 'Monthly1'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'TYTT' THEN 'Monthly2'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'TTYT' THEN 'Monthly3'
+        WHEN CONCAT(v.visit1, v.visit2, v.visit3, v.visit4) = 'TTTY' THEN 'Monthly4'
+    END AS cycle_kunjungan,
 
     -- 3. Location Details
     cwl.provinsi_code,
@@ -329,6 +337,13 @@ SELECT
     END AS flag_motoris,
     dfs.upd_date
 FROM {{ ref('dim_fcustsls') }} dfs
+CROSS JOIN LATERAL (
+    SELECT
+        CASE WHEN UPPER(TRIM(dfs.visit1)) = 'N' THEN 'T' ELSE dfs.visit1 END AS visit1,
+        CASE WHEN UPPER(TRIM(dfs.visit2)) = 'N' THEN 'T' ELSE dfs.visit2 END AS visit2,
+        CASE WHEN UPPER(TRIM(dfs.visit3)) = 'N' THEN 'T' ELSE dfs.visit3 END AS visit3,
+        CASE WHEN UPPER(TRIM(dfs.visit4)) = 'N' THEN 'T' ELSE dfs.visit4 END AS visit4
+) v
 INNER JOIN {{ ref('dim_salesman_hierarchy') }} sh 
     ON dfs.distributor_id = sh.distributor_id
    AND dfs.sls_id         = sh.sls_id
