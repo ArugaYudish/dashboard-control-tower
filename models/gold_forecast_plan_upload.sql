@@ -1,7 +1,19 @@
+{# tmp_prod harus sama persis dengan silver_sales_performance_parent supaya pg_id cocok; flag dari spx.m_flag_product. #}
 {{ config(
     materialized='table',
     pre_hook=[
       "set local work_mem = '256MB'",
+      "drop table if exists tmp_prod",
+      "create temp table tmp_prod as
+         select p.pcode, p.div_id, p.brand_id, p.subbrand_id, p.parent_id,
+                f.flag_product as flag_season
+         from spx.m_product p
+         left join (select trim(pcode) as pcode, min(trim(flag_product)) as flag_product
+                    from spx.m_flag_product
+                    where trim(flag_product) <> ''
+                    group by 1) f
+           on f.pcode = trim(p.pcode::text)
+         where p.parent_id is not null",
       "drop table if exists tmp_pg_dim",
       "create temp table tmp_pg_dim as
          select row_number() over (
@@ -10,7 +22,7 @@
                 )::int as pg_id,
                 div_id, brand_id, subbrand_id, parent_id, flag_season
          from (select distinct div_id, brand_id, subbrand_id, parent_id, flag_season
-               from spx.m_product where parent_id is not null) g",
+               from tmp_prod) g",
       "create unique index on tmp_pg_dim (pg_id)",
       "create index on tmp_pg_dim (parent_id)",
       "analyze tmp_pg_dim",
@@ -18,7 +30,7 @@
       "create temp table tmp_pcode_pg as
          select p.pcode, d.pg_id
          from (select distinct pcode, div_id, brand_id, subbrand_id, parent_id, flag_season
-               from spx.m_product where parent_id is not null) p
+               from tmp_prod) p
          join tmp_pg_dim d
            on  d.parent_id   = p.parent_id
            and d.div_id      is not distinct from p.div_id
@@ -47,18 +59,17 @@
 -- several future months -- a February upload carries March, April and May -- so this is
 -- the only place forecast-vintage analysis (M+1 vs M+2 vs M+3) is possible.
 --
--- Grain, MIXED BY DESIGN:
---   * fdos_plan / salfo rows: (year_upload, period_upload, year, period, channel, pg_id,
---     distributor_id) -- full sales hierarchy attached.
---   * fdis_plan rows:         (year_upload, period_upload, year, period, channel, pg_id)
---     with distributor_id NULL.
--- t_fdis_plan_h / t_fdis_marketing_h have no sub_id, and nothing in spx maps their
--- wh_id/buyer_id/plant_id to a distributor_id (m_distributor carries none of those
--- columns), so FDIS cannot be attributed below channel. Consequences:
---   * a filter on distributor_id / ss_id / rsm_id / grsm_id / nsm_id silently drops
---     EVERY fdis_plan row;
---   * each metric is safe to SUM on its own, but the three are only comparable when
---     sliced at product x channel x period.
+-- Grain: (year_upload, period_upload, year, period, channel, pg_id, distributor_id).
+--   * fdos_plan / salfo / stm_* are per distributor and safe to SUM.
+--   * fdis_plan is NATIONAL. t_fdis_plan_h / t_fdis_marketing_h have no sub_id, and nothing
+--     in spx maps their wh_id/buyer_id/plant_id to a distributor_id (m_distributor carries
+--     none of those columns). The national value per (version, channel, pg_id) is therefore
+--     COPIED, not split, onto every distributor row that already exists for that key -- the
+--     "root": any distributor with fdos, salfo or stm there. Consequences:
+--       * a distributor / ss / rsm / grsm / nsm filter keeps FDIS and shows the national number;
+--       * NEVER sum fdis_plan across distributors: that multiplies it by the distributor
+--         count. Take max() per (version, channel, pg_id) first, then sum over pg_id;
+--       * an FDIS key with no root row is kept once with distributor_id NULL, so none is lost.
 --
 -- There is no `week` column: all four sources are monthly uploads with no week key.
 --
@@ -109,9 +120,10 @@ fdos as (
 -- Marketing's number overrides the uploaded plan where it exists, but the two tables do
 -- not cover the same key set in either direction -- hence FULL OUTER on their shared
 -- 10-column primary key, and coalesce on every key column as well as on the qty.
+-- National total per (version, channel, pg_id); copied onto the distributor rows in `agg`.
 fdis as (
   select k.year_upload, k.period_upload, k.year, k.period,
-         k.channel, pg.pg_id, null::varchar as distributor_id,
+         k.channel, pg.pg_id,
          sum(coalesce(k.qty, 0)) as fdis_plan
   from (
     select coalesce(m.year_upload,   p.year_upload)   as year_upload,
@@ -164,6 +176,8 @@ stm as (
   group by year, period, channel, pg_id, distributor_id
 ),
 
+-- fdis stays in here even though it is not a root source: it gives fdis-only versions
+-- their stm rows, and those are what the national FDIS then attaches to.
 versi_upload as (
   select year_upload, period_upload, year, period from fdos
   union
@@ -172,37 +186,58 @@ versi_upload as (
   select year_upload, period_upload, year, period from salfo
 ),
 
--- Stacked long-form rather than a `union` key spine + three left joins: distributor_id is
--- NULL on every fdis row, so joining on it would need `is not distinct from` and lose the
--- hash joins. `group by` puts the NULL distributor in its own group, which is exactly the
--- separation we want.
+-- The distributor-level metrics, stacked long-form and aggregated once. One row per
+-- (version, channel, pg_id, distributor_id) that has fdos, salfo or stm: the root rows.
 metrics as (
   select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
-         fdos_plan, 0 as fdis_plan, 0 as salfo, 0 as stm_qty, 0 as stm_value
+         fdos_plan, 0 as salfo, 0 as stm_qty, 0 as stm_value
   from fdos
   union all
   select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
-         0, fdis_plan, 0, 0, 0
-  from fdis
-  union all
-  select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
-         0, 0, salfo, 0, 0
+         0, salfo, 0, 0
   from salfo
   union all
   select v.year_upload, v.period_upload, v.year, v.period, s.channel, s.pg_id, s.distributor_id,
-         0, 0, 0, s.stm_qty, s.stm_value
+         0, 0, s.stm_qty, s.stm_value
   from stm s
   join versi_upload v on v.year = s.year and v.period = s.period
 ),
-agg as (
+root as (
   select year_upload, period_upload, year, period, channel, pg_id, distributor_id,
          sum(fdos_plan) as fdos_plan,
-         sum(fdis_plan) as fdis_plan,
          sum(salfo)     as salfo,
          sum(stm_qty)   as stm_qty,
          sum(stm_value) as stm_value
   from metrics
   group by year_upload, period_upload, year, period, channel, pg_id, distributor_id
+),
+-- Every root row gets the FULL national FDIS of its (version, channel, pg_id): copied, not
+-- split. No new distributor rows are created for FDIS. An FDIS key with no root row at all
+-- is kept once with distributor_id NULL, so no forecast is lost.
+agg as (
+  select r.year_upload, r.period_upload, r.year, r.period, r.channel, r.pg_id, r.distributor_id,
+         r.fdos_plan, coalesce(f.fdis_plan, 0) as fdis_plan, r.salfo, r.stm_qty, r.stm_value
+  from root r
+  left join fdis f
+    on  f.year_upload   = r.year_upload
+    and f.period_upload = r.period_upload
+    and f.year          = r.year
+    and f.period        = r.period
+    and f.channel       = r.channel
+    and f.pg_id         = r.pg_id
+  union all
+  select f.year_upload, f.period_upload, f.year, f.period, f.channel, f.pg_id,
+         null::varchar, 0, f.fdis_plan, 0, 0, 0
+  from fdis f
+  where not exists (
+    select 1 from root r
+    where r.year_upload   = f.year_upload
+      and r.period_upload = f.period_upload
+      and r.year          = f.year
+      and r.period        = f.period
+      and r.channel       = f.channel
+      and r.pg_id         = f.pg_id
+  )
 )
 
 select a.channel,
@@ -234,7 +269,7 @@ left join spx.m_subbrand msubbrand
   on  msubbrand.subbrand_id = d.subbrand_id
   and msubbrand.brand_id    = d.brand_id
 left join spx.m_parent mparent on mparent.parent_id = d.parent_id
--- LEFT, not INNER: fdis rows have no distributor at all.
+-- LEFT, not INNER: an FDIS key with no root row keeps distributor_id NULL.
 left join spx.m_distributor md on md.distributor_id = a.distributor_id
 left join sales_hierarchy vsh
   on vsh.pg_id = a.pg_id and vsh.distributor_id = a.distributor_id

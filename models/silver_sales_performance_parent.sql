@@ -28,6 +28,7 @@
      (join rentang, ~200 x 200 week) -- Postgres tetap memakainya walau dimatikan.
    * statement_timeout: kalau plan memburuk lagi, build gagal sendiri dalam 1 jam alih-alih
      memegang lock di tabel sumber berhari-hari. #}
+{# flag_season di tmp_prod diambil dari spx.m_flag_product, bukan m_product.flag_season. #}
 {{ config(
     materialized='table',
     pre_hook=[
@@ -35,6 +36,17 @@
       "set local statement_timeout = '1h'",
       "set local enable_mergejoin = off",
       "set local enable_nestloop = off",
+      "drop table if exists tmp_prod",
+      "create temp table tmp_prod as
+         select p.pcode, p.div_id, p.brand_id, p.subbrand_id, p.parent_id,
+                f.flag_product as flag_season
+         from spx.m_product p
+         left join (select trim(pcode) as pcode, min(trim(flag_product)) as flag_product
+                    from spx.m_flag_product
+                    where trim(flag_product) <> ''
+                    group by 1) f
+           on f.pcode = trim(p.pcode::text)
+         where p.parent_id is not null",
       "drop table if exists tmp_pg_dim",
       "create temp table tmp_pg_dim as
          select row_number() over (
@@ -43,7 +55,7 @@
                 )::int as pg_id,
                 div_id, brand_id, subbrand_id, parent_id, flag_season
          from (select distinct div_id, brand_id, subbrand_id, parent_id, flag_season
-               from spx.m_product where parent_id is not null) g",
+               from tmp_prod) g",
       "create unique index on tmp_pg_dim (pg_id)",
       "create index on tmp_pg_dim (parent_id)",
       "analyze tmp_pg_dim",
@@ -51,7 +63,7 @@
       "create temp table tmp_pcode_pg as
          select p.pcode, d.pg_id
          from (select distinct pcode, div_id, brand_id, subbrand_id, parent_id, flag_season
-               from spx.m_product where parent_id is not null) p
+               from tmp_prod) p
          join tmp_pg_dim d
            on  d.parent_id   = p.parent_id
            and d.div_id      is not distinct from p.div_id
