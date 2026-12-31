@@ -112,13 +112,17 @@
                 climit numeric NULL,
                 flag_terminate varchar NULL,
                 flag_motoris varchar NULL,
-                upd_date timestamptz NULL
+                upd_date timestamptz NULL,
+                sbd_zip_code varchar NULL,
+                sbd_owner varchar NULL
             ) PARTITION BY RANGE (tahun, periode);
 
             ALTER TABLE IF EXISTS bift.bronze_cb
                 ADD COLUMN IF NOT EXISTS flag_terminate varchar NULL,
                 ADD COLUMN IF NOT EXISTS flag_motoris varchar NULL,
-                ADD COLUMN IF NOT EXISTS upd_date timestamptz NULL;
+                ADD COLUMN IF NOT EXISTS upd_date timestamptz NULL,
+                ADD COLUMN IF NOT EXISTS sbd_zip_code varchar NULL,
+                ADD COLUMN IF NOT EXISTS sbd_owner varchar NULL;
 
             DO $$
             DECLARE
@@ -335,7 +339,9 @@ SELECT
         WHEN sh.source_schema = 'm2' AND dfs.salesforce_id = '213' THEN 'Y'
         ELSE 'N'
     END AS flag_motoris,
-    dfs.upd_date
+    dfs.upd_date,
+    dd.sbd_zip_code,
+    dd.sbd_owner
 FROM {{ ref('dim_fcustsls') }} dfs
 CROSS JOIN LATERAL (
     SELECT
@@ -358,6 +364,8 @@ LEFT JOIN customer_with_location cwl
    AND dfs.cust_id = cwl.cust_id
 LEFT JOIN raw_ho.fgrupout mgo
     ON cwl.ogrp_id = mgo.grupout
+LEFT JOIN {{ ref('dim_distributor') }} dd
+    ON dfs.distributor_id = dd.distributor_id
 WHERE dfs.channel_id != '999'
   AND dfs.flag_aktif = 'Y'
   AND (
