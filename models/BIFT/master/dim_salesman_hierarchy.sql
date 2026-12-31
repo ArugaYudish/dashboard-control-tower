@@ -48,6 +48,9 @@ combined_hierarchy AS (
       ON c.sls_id = h.sls_id
      AND c.distributor_id = h.distributor_id
      AND c.source_schema = 'm1'
+    JOIN raw_ficom_m1.m_emp_dist ed
+      ON ed.emp_id = h.ss_id
+     AND ed.distributor_id = c.distributor_id
     JOIN raw_ficom_m1.m_distributor d
       ON c.distributor_id = d.distributor_id
      AND COALESCE(d.flag_nonsis, 'N') != 'Y'
@@ -97,6 +100,9 @@ combined_hierarchy AS (
       ON c.sls_id = h.sls_id
      AND c.distributor_id = h.distributor_id
      AND c.source_schema = 'm2'
+    JOIN raw_ficom_m2.m_emp_dist ed
+      ON ed.emp_id = h.ss_id
+     AND ed.distributor_id = c.distributor_id
     JOIN raw_ficom_m2.m_distributor d
       ON c.distributor_id = d.distributor_id
      AND COALESCE(d.flag_nonsis, 'N') != 'Y'
@@ -146,6 +152,9 @@ combined_hierarchy AS (
       ON c.sls_id = h.sls_id
      AND c.distributor_id = h.distributor_id
      AND c.source_schema = 'm3'
+    JOIN raw_ficom_m3.m_emp_dist ed
+      ON ed.emp_id = h.ss_id
+     AND ed.distributor_id = c.distributor_id
     JOIN raw_ficom_m3.m_distributor d
       ON c.distributor_id = d.distributor_id
      AND COALESCE(d.flag_nonsis, 'N') != 'Y'
